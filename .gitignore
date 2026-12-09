@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Model artifacts & derived cache
+artifacts_cache/
+*.pt
+*.pth
+*.joblib
+*.pkl
+*.faiss
+
+# Local datasets (never commit raw data)
+data/
+synthea_output/
+*.csv
+*.parquet
+
+# Environment & secrets
+.env
+.env.*
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+

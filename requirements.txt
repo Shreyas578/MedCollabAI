@@ -1,0 +1,32 @@
+# Core ML & Data
+numpy>=1.26.0
+pandas>=2.1.0
+scikit-learn>=1.4.0
+scipy>=1.11.0
+torch>=2.2.0
+torchvision>=0.17.0
+
+# Phase 1: Structured EHR & Explainability
+xgboost>=2.0.0
+lightgbm>=4.3.0
+shap>=0.45.0
+ucimlrepo>=0.0.7
+
+# Phase 2: Clinical NLP & PubMed Streaming
+transformers>=4.40.0
+datasets>=2.19.0
+accelerate>=0.29.0
+biopython>=1.83
+
+# Phase 3: ECG Streaming
+wfdb>=4.1.2
+
+# Phase 4: Medical Imaging
+timm>=0.9.16
+Pillow>=10.2.0
+
+# Phase 5: Vector Search & RAG/LLM
+faiss-cpu>=1.8.0
+openai>=1.30.0
+tqdm>=4.66.0
+
