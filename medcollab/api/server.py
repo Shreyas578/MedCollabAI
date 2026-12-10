@@ -19,6 +19,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from medcollab.config import ARTIFACT_CACHE_DIR, DECISION_SUPPORT_DISCLAIMER, EMBEDDING_DIMS, SPECIALTIES
+from medcollab.db.mysql_store import (
+    authenticate_user,
+    init_db,
+    list_cases_for_specialty,
+    register_user,
+    save_appointment,
+    save_patient_case,
+)
 from medcollab.phase1_structured.missing_info_detector import MissingInfoDetector
 from medcollab.phase2_nlp.pubmed_stream import fetch_pubmed_abstracts
 from medcollab.phase4_imaging.imaging_stream import IMAGING_TRANSFORMS
@@ -30,6 +38,7 @@ from medcollab.phase5_fusion.rag_llm import generate_explanation
 from medcollab.utils.framing import format_specialty_ranking
 
 app = FastAPI(title="MedCollab AI API", version="0.1.0")
+init_db()
 
 app.add_middleware(
     CORSMiddleware,
@@ -200,6 +209,15 @@ def analyze_patient(req: PatientAnalyzeRequest) -> Dict[str, Any]:
         img_probs[SPECIALTIES.index("Radiology")] = 0.35
         branch_probs["Imaging (DenseNet121)"] = img_probs
 
+    # Multimodal fused specialty ranking across active branches
+    fused_scores = [0.0] * len(SPECIALTIES)
+    for b_probs in branch_probs.values():
+        for idx, val in enumerate(b_probs):
+            fused_scores[idx] += val
+    f_sum = sum(fused_scores) or 1.0
+    fused_probs = [v / f_sum for v in fused_scores]
+    rankings = format_specialty_ranking(fused_probs, SPECIALTIES, top_k=4)
+
     consensus = evaluate_specialist_consensus(branch_probs)
     similar_cases = _retriever.search(fused_vec, top_k=3)
 
@@ -278,6 +296,72 @@ def list_plots() -> Dict[str, List[str]]:
     return {"plots": [f"/plots/{name}" for name in files]}
 
 
+@app.post("/api/parse-report")
+async def parse_report(file: UploadFile = File(...)) -> Dict[str, Any]:
+    """Extract plain text and any embedded medical image from .pdf, .docx, or .txt."""
+    import base64
+    import io
+    from PIL import Image
+    import matplotlib.cm as cm
+
+    raw = await file.read()
+    name = (file.filename or "").lower()
+    text = ""
+    xray_result = None
+
+    if name.endswith(".pdf"):
+        from pypdf import PdfReader
+        reader = PdfReader(io.BytesIO(raw))
+        text = "\n".join(page.extract_text() or "" for page in reader.pages)
+        # Extract largest embedded image from PDF and run Phase 4 saliency
+        best_bytes = None
+        for page in reader.pages:
+            for img_file in getattr(page, "images", []):
+                if best_bytes is None or len(img_file.data) > len(best_bytes):
+                    best_bytes = img_file.data
+        if best_bytes:
+            try:
+                pil_img = Image.open(io.BytesIO(best_bytes)).convert("RGB")
+                tensor = IMAGING_TRANSFORMS(pil_img).unsqueeze(0)
+                tensor.requires_grad_(True)
+                model = ChestXrayBranch(backbone_name="densenet121", num_flags=2, pretrained=False)
+                ckpt = ARTIFACT_CACHE_DIR / "phase4_densenet121.pt"
+                if ckpt.exists():
+                    model.load_state_dict(torch.load(ckpt, map_location="cpu"))
+                model.eval()
+                out = model(tensor)
+                flag_prob = float(torch.softmax(out["logits"], dim=-1)[0][1].item())
+                out["logits"][0, 1].backward()
+                sal = tensor.grad.data.abs().max(dim=1)[0][0].numpy()
+                sal = (sal - sal.min()) / (sal.max() - sal.min() + 1e-8)
+                base_resized = np.array(pil_img.resize((224, 224)), dtype=np.float32) / 255.0
+                heat = cm.jet(sal)[:, :, :3].astype(np.float32)
+                blended = np.clip(0.62 * base_resized + 0.38 * heat, 0.0, 1.0)
+                out_pil = Image.fromarray((blended * 255).astype(np.uint8))
+                buf = io.BytesIO()
+                out_pil.save(buf, format="PNG")
+                b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+                orig_buf = io.BytesIO()
+                pil_img.resize((224, 224)).save(orig_buf, format="PNG")
+                orig_b64 = base64.b64encode(orig_buf.getvalue()).decode("ascii")
+                xray_result = {
+                    "disclaimer": DECISION_SUPPORT_DISCLAIMER,
+                    "finding_flag": "Thoracic Finding Flagged" if flag_prob >= 0.5 else "No Acute Finding Flagged",
+                    "thoracic_flag_score": round(flag_prob, 4),
+                    "original_data_url": f"data:image/png;base64,{orig_b64}",
+                    "heatmap_data_url": f"data:image/png;base64,{b64}",
+                }
+            except Exception:
+                xray_result = None
+    elif name.endswith(".docx"):
+        import docx
+        doc = docx.Document(io.BytesIO(raw))
+        text = "\n".join(p.text for p in doc.paragraphs)
+    else:
+        text = raw.decode("utf-8", errors="ignore")
+    return {"text": text, "xray_result": xray_result}
+
+
 @app.post("/api/xray")
 async def analyze_xray(file: UploadFile = File(...)) -> Dict[str, Any]:
     """Run Phase 4 DenseNet121 + gradient saliency overlay on an uploaded X-ray."""
@@ -321,6 +405,85 @@ async def analyze_xray(file: UploadFile = File(...)) -> Dict[str, Any]:
         "thoracic_flag_score": round(flag_prob, 4),
         "heatmap_data_url": f"data:image/png;base64,{b64}",
     }
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class PatientCaseCreate(BaseModel):
+    patient_id: str
+    patient_phone: str = ""
+    specialty: str
+    organ_key: str = "heart"
+    original_doc_name: str = ""
+    original_doc_text: str = ""
+    report_html: str = ""
+    summary_text: str = ""
+
+
+class AppointmentCreate(BaseModel):
+    patient_id: str
+    patient_phone: str
+    specialty: str
+    appointment_time: str
+
+
+class SignupRequest(BaseModel):
+    name: str
+    email: str
+    password: str
+    role: str = "specialist"
+    specialty: str = "Cardiology"
+
+
+@app.post("/api/signup")
+def signup(req: SignupRequest) -> Dict[str, Any]:
+    spec = "All" if req.role == "diagnostic" else req.specialty
+    return register_user(req.email, req.password, req.role, spec, req.name)
+
+
+@app.post("/api/login")
+def login(req: LoginRequest) -> Dict[str, Any]:
+    user = authenticate_user(req.email, req.password)
+    if not user:
+        return {"ok": False, "error": "Invalid email or password"}
+    return {"ok": True, "user": user}
+
+
+@app.post("/api/cases")
+def create_case(req: PatientCaseCreate) -> Dict[str, Any]:
+    saved = save_patient_case(req.model_dump())
+    return {"ok": True, "case": saved}
+
+
+@app.get("/api/cases/{specialty}")
+def get_cases(specialty: str) -> Dict[str, Any]:
+    return {"cases": list_cases_for_specialty(specialty)}
+
+
+@app.post("/api/appointments")
+def schedule_appointment(req: AppointmentCreate) -> Dict[str, Any]:
+    import os
+    sid = os.environ.get("TWILIO_ACCOUNT_SID")
+    token = os.environ.get("TWILIO_AUTH_TOKEN")
+    from_num = os.environ.get("TWILIO_FROM_NUMBER")
+    msg_body = (
+        f"MedCollab AI: Appointment scheduled for Patient {req.patient_id} "
+        f"with {req.specialty} on {req.appointment_time}."
+    )
+    sms_status = "Simulated SMS Sent (set TWILIO_* in .env for live SMS)"
+    if sid and token and from_num and req.patient_phone:
+        try:
+            from twilio.rest import Client
+            Client(sid, token).messages.create(body=msg_body, from_=from_num, to=req.patient_phone)
+            sms_status = f"Live SMS Sent via Twilio to {req.patient_phone}"
+        except Exception as exc:
+            sms_status = f"SMS Fallback ({exc})"
+
+    appt = save_appointment({**req.model_dump(), "sms_status": sms_status})
+    return {"ok": True, "appointment": appt, "sms_status": sms_status}
 
 
 @app.get("/api/organs/{organ_key}")

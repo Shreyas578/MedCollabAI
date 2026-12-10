@@ -286,10 +286,12 @@ const Organ3DViewer = forwardRef(function Organ3DViewer({ affectedSpecialty, sha
 
       const prevPos = cam.position.clone()
       const saved = []
+      const flaggedSet = new Set()
       grp.traverse((c) => {
         if (c.isMesh && c.material) {
           saved.push({ mat: c.material, color: c.material.color.clone(), emissive: c.material.emissive.clone(), ei: c.material.emissiveIntensity })
           if (c.userData.isFlagged) {
+            flaggedSet.add(c.userData.partName)
             c.material.color.set('#F59E0B')
             c.material.emissive.set('#D97706')
             c.material.emissiveIntensity = 0.75
@@ -305,17 +307,20 @@ const Organ3DViewer = forwardRef(function Organ3DViewer({ affectedSpecialty, sha
         shots.push(ren.domElement.toDataURL('image/png'))
       }
 
-      // 3rd shot: Isolated Affected Sub-Parts (dim healthy tissue)
+      // 3rd shot: Isolated Affected Sub-Parts (hide healthy tissue)
       grp.traverse((c) => {
-        if (c.isMesh && c.material && !c.userData.isFlagged) {
-          c.material.transparent = true
-          c.material.opacity = 0.08
+        if (c.isMesh && !c.userData.isFlagged) {
+          c.visible = false
         }
       })
       cam.position.set(85, 55, 105)
       cam.lookAt(0, 0, 0)
       ren.render(scn, cam)
       shots.push(ren.domElement.toDataURL('image/png'))
+
+      grp.traverse((c) => {
+        if (c.isMesh) c.visible = true
+      })
 
       saved.forEach((s) => {
         s.mat.color.copy(s.color)
@@ -326,7 +331,7 @@ const Organ3DViewer = forwardRef(function Organ3DViewer({ affectedSpecialty, sha
       })
       cam.position.copy(prevPos)
       ren.render(scn, cam)
-      return shots
+      return { shots, flaggedParts: Array.from(flaggedSet) }
     },
   }))
 

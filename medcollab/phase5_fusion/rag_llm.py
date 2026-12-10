@@ -59,16 +59,22 @@ def generate_explanation(
             client = OpenAI(api_key=groq_key, base_url="https://api.groq.com/openai/v1")
             avail = [
                 m.id for m in client.models.list().data
-                if not any(bad in m.id.lower() for bad in ("whisper", "guard", "tts", "vision"))
+                if not any(bad in m.id.lower() for bad in ("whisper", "guard", "tts", "vision", "orpheus", "canopylabs"))
             ]
-            chosen = next((m for m in avail if "llama" in m.lower()), avail[0] if avail else "llama3-8b-8192")
-            resp = client.chat.completions.create(
-                model=chosen,
-                messages=[{"role": "user", "content": prompt[:3500]}],
-                max_tokens=700,
-                temperature=0.2,
-            )
-            return resp.choices[0].message.content or ""
+            # Sort so llama/mixtral/gemma/qwen chat models are tried first
+            avail.sort(key=lambda m: 0 if any(k in m.lower() for k in ("llama", "mixtral", "gemma", "qwen")) else 1)
+            for chosen in avail[:5]:
+                try:
+                    resp = client.chat.completions.create(
+                        model=chosen,
+                        messages=[{"role": "user", "content": prompt[:3500]}],
+                        max_tokens=1400,
+                        temperature=0.2,
+                    )
+                    if resp.choices[0].message.content:
+                        return resp.choices[0].message.content
+                except Exception:
+                    continue
         except Exception as exc:
             print(f"[Warning] Groq LLM call failed ({exc}); using structured fallback.")
 

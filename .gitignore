@@ -36,6 +36,8 @@ frontend/public/models/*.gltf
 # Environment & secrets
 .env
 .env.*
+*.log
+*.sql
 
 # IDE / OS
 .vscode/
