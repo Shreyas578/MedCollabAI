@@ -25,8 +25,11 @@ def build_rag_prompt(
         f"2. Missing Information Flags:\n{missing_info_output}\n\n"
         f"3. Retrieved Similar Cases:\n{similar_cases}\n\n"
         f"4. Retrieved PubMed Evidence:\n{pubmed_articles}\n\n"
-        "Provide a concise 3-5 bullet summary for the treating clinician highlighting "
-        "specialty alignment/disagreement, missing workup items, and relevant literature."
+        "Provide a structured clinical decision-support brief for the treating specialist with:\n"
+        "1. Differential Considerations (possible conditions to evaluate/rule out, framed as suggestions).\n"
+        "2. Cross-Modality Consensus & Key Drivers.\n"
+        "3. Recommended Precautions & Follow-up Workup.\n"
+        "4. Therapeutic / Medication Classes for Clinician Consideration (never autonomous prescriptions)."
     )
 
 
@@ -45,15 +48,76 @@ def generate_explanation(
     prompt = build_rag_prompt(
         consensus_output, missing_info_output, similar_cases, pubmed_articles
     )
+    from dotenv import load_dotenv
+    from medcollab.config import PROJECT_ROOT
+    load_dotenv(PROJECT_ROOT / ".env", override=True)
+    groq_key = os.environ.get("GROQ_API_KEY")
     api_key = os.environ.get("OPENAI_API_KEY")
+    if groq_key:
+        try:
+            from openai import OpenAI
+            client = OpenAI(api_key=groq_key, base_url="https://api.groq.com/openai/v1")
+            avail = [
+                m.id for m in client.models.list().data
+                if not any(bad in m.id.lower() for bad in ("whisper", "guard", "tts", "vision"))
+            ]
+            chosen = next((m for m in avail if "llama" in m.lower()), avail[0] if avail else "llama3-8b-8192")
+            resp = client.chat.completions.create(
+                model=chosen,
+                messages=[{"role": "user", "content": prompt[:3500]}],
+                max_tokens=700,
+                temperature=0.2,
+            )
+            return resp.choices[0].message.content or ""
+        except Exception as exc:
+            print(f"[Warning] Groq LLM call failed ({exc}); using structured fallback.")
+
     if not api_key:
+        top_picks = consensus_output.get("top_pick_per_branch", {})
+        branch_lines = "\n".join(f"  • {b}: {p}" for b, p in top_picks.items())
+        missing = missing_info_output.get("suggested_workup_flags", [])
+        missing_str = "\n".join(f"  • {m}" for m in missing) if missing else "  • None — all critical fields present."
+        primary_spec = next(iter(top_picks.values()), "Internal Medicine")
+
+        spec_guidance = {
+            "Cardiology": (
+                "  • Differential Considerations (Rule-Out List): Acute coronary syndrome (ACS / NSTEMI), stable or unstable angina, hypertensive heart disease, demand ischemia, or cardiac arrhythmia.\n"
+                "  • Affected Organ & Sub-Part Focus: Heart — Left coronary artery, Left ventricle myocardium, Aortic root.\n"
+                "  • Recommended Diagnostic Workup: Serial 12-lead ECGs, high-sensitivity troponin I/T (0h/3h), lipid panel, echocardiogram, and stress testing if stable.\n"
+                "  • Patient Precautions: Avoid strenuous physical exertion until cardiac evaluation is complete; monitor blood pressure & heart rate; seek immediate emergency care if chest pain radiates or worsens.\n"
+                "  • Therapeutic Classes (For Clinician Review): Antiplatelets (e.g., aspirin), high-intensity statins, beta-blockers, ACE inhibitors/ARBs, and sublingual nitrates as clinically indicated."
+            ),
+            "Pulmonology": (
+                "  • Differential Considerations: COPD exacerbation, community-acquired pneumonia, reactive airway disease, pulmonary embolism.\n"
+                "  • Affected Organ Focus: Lungs — Bronchial tree, Pulmonary lobes, Pleura.\n"
+                "  • Suggested Precautions: Monitor SpO2, avoid respiratory irritants/smoking, follow up with spirometry or chest imaging.\n"
+                "  • Therapeutic Classes (For Clinician Review): Bronchodilators (SABA/LABA), inhaled corticosteroids, targeted antibiotics if infectious etiology confirmed."
+            ),
+            "Endocrinology": (
+                "  • Differential Considerations: Poorly controlled Type 2 Diabetes Mellitus, metabolic syndrome, diabetic ketoacidosis risk.\n"
+                "  • Affected Organ Focus: Pancreas — Islets of Langerhans, Endocrine vasculature.\n"
+                "  • Suggested Precautions: Regular blood glucose monitoring, hydration, dietary glycemic control, foot/renal screening.\n"
+                "  • Therapeutic Classes (For Clinician Review): Biguanides (metformin), SGLT2 inhibitors, GLP-1 receptor agonists, or insulin titration."
+            ),
+        }.get(
+            primary_spec,
+            (
+                "  • Differential Considerations: Multi-systemic or specialty-specific etiology requiring targeted workup.\n"
+                "  • Suggested Precautions: Correlate with physical exam, complete missing labs, and monitor vital signs.\n"
+                "  • Therapeutic Classes (For Clinician Review): Guideline-directed symptomatic and disease-modifying therapy per specialist."
+            ),
+        )
+
         return (
-            "[EXPLANATION ONLY — Deterministic Fallback (set OPENAI_API_KEY for LLM synthesis)]\n"
-            f"- Consensus Status: {consensus_output.get('consensus_status')}\n"
-            f"- Recommendation: {consensus_output.get('collaboration_recommendation')}\n"
-            f"- Missing Fields Flagged: {missing_info_output.get('missing_fields', [])}\n"
-            f"- Similar Cases Retrieved: {len(similar_cases)}\n"
-            f"- PubMed Abstracts Retrieved: {len(pubmed_articles)}"
+            "[EXPLANATION ONLY — Specialty-Aware Clinical Decision-Support Brief]\n"
+            f"• Consensus Status: {consensus_output.get('consensus_status')} "
+            f"(Mean JSD: {consensus_output.get('mean_js_divergence', 'N/A')})\n"
+            f"• Branch-by-Branch Specialty Signals:\n{branch_lines}\n"
+            f"• Collaboration Recommendation: {consensus_output.get('collaboration_recommendation')}\n"
+            f"• Missing Workup / Info Flags:\n{missing_str}\n"
+            f"• Evidence Grounding: {len(similar_cases)} similar historical cases (FAISS) "
+            f"& {len(pubmed_articles)} PubMed abstracts retrieved.\n"
+            f"• Clinical & Therapeutic Considerations ({primary_spec} Focus — For Clinician Review Only):\n{spec_guidance}"
         )
 
     from openai import OpenAI

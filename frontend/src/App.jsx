@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { Activity, AlertTriangle, CheckCircle2, FileText, GitMerge, Search, Users } from 'lucide-react'
+import Organ3DViewer from './Organ3DViewer.jsx'
 
 const SPECIALTIES = [
   'Cardiology',
@@ -9,6 +10,23 @@ const SPECIALTIES = [
   'Emergency / Critical Care',
   'Neurology',
   'Radiology',
+  'Gastroenterology',
+  'Nephrology',
+  'Ophthalmology',
+  'Orthopedics',
+  'Urology',
+  'Hematology',
+  'ENT / Otolaryngology',
+  'Dermatology',
+  'Obstetrics / Gynecology',
+  'Psychiatry / Psychology',
+  'Oncology',
+  'Rheumatology',
+  'Pediatrics / Neonatology',
+  'Surgery',
+  'Neurosurgery',
+  'Physical Medicine / Rehab',
+  'Allergy / Immunology',
 ]
 
 export default function App() {
@@ -21,7 +39,7 @@ export default function App() {
     max_heart_rate: 132,
     hba1c: '',
     clinical_note: '62yo male with exertional chest tightness and mild dyspnea.',
-    receiving_specialty: 'Cardiology',
+    receiving_specialty: 'Auto',
     has_ecg: true,
     has_imaging: true,
   })
@@ -29,37 +47,92 @@ export default function App() {
   const [analysis, setAnalysis] = useState(null)
   const [consultations, setConsultations] = useState([])
   const [consultNote, setConsultNote] = useState('')
+  const [xrayResult, setXrayResult] = useState(null)
   const [loading, setLoading] = useState(false)
+  const viewerRef = useRef(null)
+
+  const handleXrayUpload = async (e) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    const fd = new FormData()
+    fd.append('file', file)
+    try {
+      const res = await fetch('/api/xray', { method: 'POST', body: fd })
+      const data = await res.json()
+      setXrayResult(data)
+    } catch (err) {
+      console.error('X-ray upload error:', err)
+    }
+  }
 
   const downloadReport = () => {
     if (!analysis) return
-    const lines = [
-      'MEDCOLLAB AI — MULTI-SPECIALTY DECISION SUPPORT REPORT',
-      '======================================================',
-      `Disclaimer: ${analysis.disclaimer}`,
-      `Patient ID: ${analysis.patient_id} | Receiving Specialty: ${analysis.receiving_specialty}`,
-      '',
-      `1. Missing-Info Completeness: ${Math.round(analysis.missing_info.completeness_score * 100)}%`,
-      `   Flagged Items: ${analysis.missing_info.suggested_workup_flags.join('; ') || 'None'}`,
-      '',
-      '2. Ranked Specialty Consults:',
-      ...(analysis.specialty_rankings || []).map(
-        (r) => `   #${r.rank} ${r.suggested_specialty} (${(r.support_score * 100).toFixed(1)}%)`
-      ),
-      '',
-      `3. Consensus Status: ${analysis.consensus?.consensus_status} (Mean JSD: ${analysis.consensus?.mean_js_divergence})`,
-      `   Recommendation: ${analysis.consensus?.collaboration_recommendation}`,
-      '',
-      '4. Specialty-Aware Summary:',
-      analysis.specialty_aware_summary || '',
+    const shots = viewerRef.current?.captureReportSnapshots?.() || []
+    const viewLabels = [
+      '1. Front Anatomical View (Affected Parts Highlighted)',
+      '2. Isometric 3/4 View (Affected Parts Highlighted)',
+      '3. Isolated Affected Sub-Parts (Close-Up — Healthy Tissue Dimmed)',
     ]
-    const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `${analysis.patient_id}_decision_support_report.txt`
-    a.click()
-    URL.revokeObjectURL(url)
+    const organImgsHtml = shots.length
+      ? `<div class="box"><h3>3D Affected Organ Snapshots — ${analysis.receiving_specialty} Focus</h3>
+         <p style="font-size:12px;color:#526B67">Amber-gold highlights indicate flagged anatomical sub-parts for specialist review.</p>
+         <div style="display:flex;gap:14px;flex-wrap:wrap">${shots.map((s, i) => `<div><div style="font-size:11px;font-weight:bold;margin-bottom:4px">${viewLabels[i] || 'View'}</div><img src="${s}" /></div>`).join('')}</div></div>`
+      : ''
+
+    const shapBarsHtml = (analysis.shap_explanation || []).map((s) => {
+      const pct = Math.min(Math.abs(s.shap_contribution) * 45, 100)
+      const col = s.shap_contribution >= 0 ? '#00BFA5' : '#F59E0B'
+      return `<div style="margin:6px 0;font-size:12px">
+        <div style="display:flex;justify-content:space-between"><span>${s.feature}</span><strong>${s.shap_contribution >= 0 ? '+' : ''}${s.shap_contribution}</strong></div>
+        <div style="height:8px;background:#E2ECEA;border-radius:4px"><div style="width:${pct}%;height:100%;background:${col};border-radius:4px"></div></div>
+      </div>`
+    }).join('')
+
+    const rankBarsHtml = (analysis.specialty_rankings || []).map((r) => `
+      <div style="margin:6px 0;font-size:12px">
+        <div style="display:flex;justify-content:space-between"><span>#${r.rank} ${r.suggested_specialty}</span><strong>${(r.support_score * 100).toFixed(1)}%</strong></div>
+        <div style="height:8px;background:#E2ECEA;border-radius:4px"><div style="width:${(r.support_score * 100).toFixed(1)}%;height:100%;background:#007A78;border-radius:4px"></div></div>
+      </div>`).join('')
+
+    const ecgHtml = analysis.ecg_waveform?.length
+      ? `<div class="box"><h3>Streamed MIT-BIH ECG Lead-I Waveform</h3>
+         <svg viewBox="0 0 600 70" style="width:100%;height:70px;background:#0F172A;border-radius:6px">
+           <polyline fill="none" stroke="#00BFA5" stroke-width="1.8" points="${analysis.ecg_waveform.map((v, i) => `${(i / (analysis.ecg_waveform.length - 1)) * 600},${64 - v * 56}`).join(' ')}" />
+         </svg></div>`
+      : ''
+    const html = `<!doctype html><html><head><title>MedCollab AI Report - ${analysis.patient_id}</title>
+      <style>body{font-family:Arial,sans-serif;padding:32px;color:#102A27;max-width:900px;margin:auto}
+      h1{color:#007A78;border-bottom:2px solid #00BFA5;padding-bottom:8px}
+      .warn{background:#FFF8E6;border-left:4px solid #F59E0B;padding:10px;margin:12px 0;font-size:13px}
+      .box{border:1px solid #D5E3E0;border-radius:8px;padding:14px;margin:14px 0}
+      img{max-width:420px;border-radius:8px;border:1px solid #D5E3E0}</style></head><body>
+      <h1>MedCollab AI — Multi-Specialty Decision Support Report</h1>
+      <div class="warn"><strong>DECISION SUPPORT ONLY:</strong> ${analysis.disclaimer}</div>
+      <p><strong>Patient ID:</strong> ${analysis.patient_id} | <strong>Receiving Specialty:</strong> ${analysis.receiving_specialty}</p>
+      ${organImgsHtml}
+      ${ecgHtml}
+      ${xrayResult ? `<div class="box"><h3>Chest X-Ray Saliency & Thoracic Flag</h3><p><strong>${xrayResult.finding_flag}</strong> (${(xrayResult.thoracic_flag_score * 100).toFixed(1)}%)</p><img src="${xrayResult.heatmap_data_url}" /></div>` : ''}
+      <div class="box"><h3>1. Missing-Info & Workup Flags (${Math.round(analysis.missing_info.completeness_score * 100)}% Complete)</h3>
+      <p>${analysis.missing_info.suggested_workup_flags.join('<br/>') || 'All critical fields present.'}</p></div>
+      <div class="box"><h3>2. Ranked Specialty Consults & SHAP Drivers</h3>
+      ${rankBarsHtml}
+      <h4 style="margin-top:12px;font-size:13px;color:#007A78">SHAP Feature Attributions (Explanation Only)</h4>
+      ${shapBarsHtml}</div>
+      <div class="box"><h3>3. Cross-Modality Consensus</h3>
+      <p><strong>Status:</strong> ${analysis.consensus?.consensus_status} (Mean JSD: ${analysis.consensus?.mean_js_divergence})<br/>
+      ${analysis.consensus?.collaboration_recommendation}</p></div>
+      <div class="box"><h3>4. Specialty-Aware Summary & Suggested Precautions</h3>
+      <pre style="white-space:pre-wrap;font-family:inherit">${analysis.specialty_aware_summary || ''}</pre>
+      <p><em>Suggested Precautions (For Clinician Review):</em> Verify missing labs/imaging flagged above, correlate with physical exam, and consider multi-specialty review if cross-modality disagreement is flagged.</p></div>
+      <div class="box"><h3>5. Retrieved Similar Cases (FAISS) & PubMed Evidence</h3>
+      <p>${(analysis.similar_cases || []).map((c) => `${c.case_id} (${c.primary_consult}, sim: ${c.similarity_score})`).join('<br/>')}</p>
+      <p>${(analysis.pubmed_evidence || []).map((p) => `PMID ${p.pmid}: ${p.title}`).join('<br/>') || 'No PubMed abstracts fetched.'}</p></div>
+      </body></html>`
+    const win = window.open('', '_blank')
+    if (win) {
+      win.document.write(html)
+      win.document.close()
+    }
   }
 
   const applyPreset = (preset) => {
@@ -160,6 +233,31 @@ export default function App() {
         DECISION SUPPORT ONLY: Outputs represent statistical flags, specialty rankings, and retrieved evidence for clinician review. They do NOT constitute a medical diagnosis.
       </div>
 
+      {analysis && !analysis.error && (
+        <div style={{ maxWidth: '1360px', margin: '1rem auto 0', padding: '0 1.5rem', display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '1rem' }}>
+          <div className="card" style={{ padding: '0.85rem 1rem' }}>
+            <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 600 }}>RECORD COMPLETENESS</div>
+            <div style={{ fontSize: '1.35rem', fontWeight: 700, color: '#007A78' }}>{Math.round(analysis.missing_info.completeness_score * 100)}%</div>
+          </div>
+          <div className="card" style={{ padding: '0.85rem 1rem' }}>
+            <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 600 }}>PRIMARY CONSULT</div>
+            <div style={{ fontSize: '1.15rem', fontWeight: 700, color: '#0B2B26' }}>{analysis.specialty_rankings?.[0]?.suggested_specialty || '—'}</div>
+          </div>
+          <div className="card" style={{ padding: '0.85rem 1rem' }}>
+            <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 600 }}>CONSENSUS STATUS</div>
+            <div style={{ fontSize: '1.05rem', fontWeight: 700, color: analysis.consensus?.consensus_status === 'ALIGNED' ? '#065F46' : '#B45309' }}>
+              {analysis.consensus?.consensus_status || '—'}
+            </div>
+          </div>
+          <div className="card" style={{ padding: '0.85rem 1rem' }}>
+            <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 600 }}>ACTIVE MODALITIES</div>
+            <div style={{ fontSize: '1.15rem', fontWeight: 700, color: '#007A78' }}>
+              {2 + (form.has_ecg ? 1 : 0) + (form.has_imaging ? 1 : 0)} / 4 Branches
+            </div>
+          </div>
+        </div>
+      )}
+
       <main className="container">
         {/* Left: Multimodal Patient Intake */}
         <section className="card">
@@ -192,6 +290,10 @@ export default function App() {
                 <input type="number" value={form.fasting_glucose} onChange={(e) => setForm({ ...form, fasting_glucose: e.target.value })} />
               </div>
               <div className="form-group">
+                <label>Max Heart Rate (bpm)</label>
+                <input type="number" value={form.max_heart_rate} onChange={(e) => setForm({ ...form, max_heart_rate: e.target.value })} />
+              </div>
+              <div className="form-group">
                 <label>HbA1c (% — leave blank to test missing-info)</label>
                 <input type="number" step="0.1" value={form.hba1c} onChange={(e) => setForm({ ...form, hba1c: e.target.value })} />
               </div>
@@ -200,6 +302,7 @@ export default function App() {
             <div className="form-group">
               <label>Receiving Specialty (for Specialty-Aware Summary)</label>
               <select value={form.receiving_specialty} onChange={(e) => setForm({ ...form, receiving_specialty: e.target.value })}>
+                <option value="Auto">Auto (Model&apos;s #1 Ranked Specialist)</option>
                 {SPECIALTIES.map((s) => <option key={s} value={s}>{s}</option>)}
               </select>
             </div>
@@ -213,6 +316,13 @@ export default function App() {
               <label><input type="checkbox" checked={form.has_ecg} onChange={(e) => setForm({ ...form, has_ecg: e.target.checked })} /> Include 12-Lead ECG (Phase 3)</label>
               <label><input type="checkbox" checked={form.has_imaging} onChange={(e) => setForm({ ...form, has_imaging: e.target.checked })} /> Include Chest X-Ray (Phase 4)</label>
             </div>
+
+            {form.has_imaging && (
+              <div className="form-group">
+                <label>Upload Chest X-Ray (Phase 4 Saliency)</label>
+                <input type="file" accept="image/*" onChange={handleXrayUpload} />
+              </div>
+            )}
 
             <button className="btn-primary" type="submit" disabled={loading}>
               {loading ? 'Running Multimodal Pipeline...' : 'Run Decision-Support Pipeline'}
@@ -264,17 +374,48 @@ export default function App() {
                 <div style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-muted)', marginBottom: '0.35rem' }}>
                   Top SHAP Feature Attributions (Explanation Only)
                 </div>
-                {analysis.shap_explanation.map((s) => (
-                  <div key={s.feature} style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.8rem', padding: '0.2rem 0' }}>
-                    <span>{s.feature}</span>
-                    <span style={{ color: s.shap_contribution >= 0 ? '#065F46' : '#92400E', fontWeight: 600 }}>
-                      {s.shap_contribution >= 0 ? '+' : ''}{s.shap_contribution}
-                    </span>
-                  </div>
-                ))}
+                {analysis.shap_explanation.map((s) => {
+                  const pct = Math.min(Math.abs(s.shap_contribution) * 45, 100)
+                  const pos = s.shap_contribution >= 0
+                  return (
+                    <div key={s.feature} style={{ marginBottom: '0.35rem', fontSize: '0.78rem' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                        <span>{s.feature}</span>
+                        <span style={{ color: pos ? '#065F46' : '#92400E', fontWeight: 600 }}>
+                          {pos ? '+' : ''}{s.shap_contribution}
+                        </span>
+                      </div>
+                      <div style={{ height: '5px', background: '#E2ECEA', borderRadius: '3px', overflow: 'hidden', marginTop: '2px' }}>
+                        <div style={{ width: `${pct}%`, height: '100%', background: pos ? '#00BFA5' : '#F59E0B' }} />
+                      </div>
+                    </div>
+                  )
+                })}
               </div>
             )}
           </div>
+
+          <Organ3DViewer
+            ref={viewerRef}
+            affectedSpecialty={analysis?.specialty_rankings?.[0]?.suggested_specialty}
+            shapExplanation={analysis?.shap_explanation || []}
+          />
+
+          {form.has_ecg && analysis?.ecg_waveform?.length > 0 && (
+            <div className="card full-span">
+              <h2>Streamed MIT-BIH ECG Lead-I Waveform (Phase 3)</h2>
+              <svg viewBox="0 0 600 80" style={{ width: '100%', height: '80px', background: '#0F172A', borderRadius: '6px' }}>
+                <polyline
+                  fill="none"
+                  stroke="#00BFA5"
+                  strokeWidth="1.8"
+                  points={analysis.ecg_waveform
+                    .map((v, i) => `${(i / (analysis.ecg_waveform.length - 1)) * 600},${72 - v * 64}`)
+                    .join(' ')}
+                />
+              </svg>
+            </div>
+          )}
 
           {/* Explainable Consensus Engine */}
           <div className="card full-span">

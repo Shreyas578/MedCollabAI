@@ -29,6 +29,7 @@ synthea_output/
 # Frontend
 frontend/node_modules/
 frontend/dist/
+frontend/models/
 frontend/public/models/*.glb
 frontend/public/models/*.gltf
 

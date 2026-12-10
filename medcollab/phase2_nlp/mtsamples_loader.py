@@ -20,6 +20,22 @@ MTSAMPLES_SPECIALTY_MAP: Dict[str, str] = {
     "Emergency Room Reports": "Emergency / Critical Care",
     "Neurology": "Neurology",
     "Radiology": "Radiology",
+    "Gastroenterology": "Gastroenterology",
+    "Nephrology": "Nephrology",
+    "Ophthalmology": "Ophthalmology",
+    "Orthopedic": "Orthopedics",
+    "Urology": "Urology",
+    "Hematology - Oncology": "Hematology",
+    "ENT - Otolaryngology": "ENT / Otolaryngology",
+    "Dermatology": "Dermatology",
+    "Obstetrics / Gynecology": "Obstetrics / Gynecology",
+    "Psychiatry / Psychology": "Psychiatry / Psychology",
+    "Pediatrics - Neonatal": "Pediatrics / Neonatology",
+    "Surgery": "Surgery",
+    "Neurosurgery": "Neurosurgery",
+    "Physical Medicine - Rehab": "Physical Medicine / Rehab",
+    "Allergy / Immunology": "Allergy / Immunology",
+    "Rheumatology": "Rheumatology",
 }
 
 

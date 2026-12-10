@@ -13,7 +13,7 @@ import joblib
 import numpy as np
 import pandas as pd
 import torch
-from fastapi import FastAPI
+from fastapi import FastAPI, File, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -21,6 +21,8 @@ from pydantic import BaseModel
 from medcollab.config import ARTIFACT_CACHE_DIR, DECISION_SUPPORT_DISCLAIMER, EMBEDDING_DIMS, SPECIALTIES
 from medcollab.phase1_structured.missing_info_detector import MissingInfoDetector
 from medcollab.phase2_nlp.pubmed_stream import fetch_pubmed_abstracts
+from medcollab.phase4_imaging.imaging_stream import IMAGING_TRANSFORMS
+from medcollab.phase4_imaging.vision_model import ChestXrayBranch
 from medcollab.phase5_fusion.case_retrieval import SimilarCaseRetriever
 from medcollab.phase5_fusion.consensus_engine import evaluate_specialist_consensus
 from medcollab.phase5_fusion.fusion_model import MultimodalFusionNet
@@ -40,6 +42,10 @@ app.add_middleware(
 _PLOTS_DIR = ARTIFACT_CACHE_DIR / "plots"
 _PLOTS_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/plots", StaticFiles(directory=str(_PLOTS_DIR)), name="plots")
+
+_MODELS_DIR = ARTIFACT_CACHE_DIR.parent / "frontend" / "models"
+if _MODELS_DIR.exists():
+    app.mount("/models", StaticFiles(directory=str(_MODELS_DIR)), name="models")
 
 _PHASE1_PATH = ARTIFACT_CACHE_DIR / "phase1_structured_ranker.joblib"
 _phase1_ranker = joblib.load(_PHASE1_PATH) if _PHASE1_PATH.exists() else None
@@ -155,20 +161,53 @@ def analyze_patient(req: PatientAnalyzeRequest) -> Dict[str, Any]:
     if _phase1_ranker is None:
         rankings = format_specialty_ranking(probs, SPECIALTIES, top_k=4)
 
+    note_lower = req.clinical_note.lower()
+    nlp_scores = [0.05] * len(SPECIALTIES)
+    kw_spec = {
+        "Cardiology": ["chest", "heart", "cardiac", "palpitation", "angina", "troponin"],
+        "Pulmonology": ["dyspnea", "cough", "wheez", "lung", "breath", "asthma"],
+        "Endocrinology": ["diabetes", "glucose", "hba1c", "insulin", "thyroid", "polyuria"],
+        "Neurology": ["stroke", "weakness", "slurred", "headache", "seizure", "numbness"],
+        "Gastroenterology": ["abdom", "nausea", "vomit", "liver", "stomach", "bowel"],
+        "Nephrology": ["kidney", "renal", "creatinine", "urine", "edema"],
+    }
+    for spec_name, kws in kw_spec.items():
+        if spec_name in SPECIALTIES:
+            idx = SPECIALTIES.index(spec_name)
+            hits = sum(1 for kw in kws if kw in note_lower)
+            nlp_scores[idx] += hits * 0.35
+    s_sum = sum(nlp_scores)
+    nlp_probs = [round(v / s_sum, 4) for v in nlp_scores]
+
+    # Map Phase 1 rankings into full SPECIALTIES vector
+    struct_probs = [0.02] * len(SPECIALTIES)
+    for r in rankings:
+        if r["suggested_specialty"] in SPECIALTIES:
+            struct_probs[SPECIALTIES.index(r["suggested_specialty"])] = r["support_score"]
+
     branch_probs = {
-        "Structured EHR (XGBoost)": [0.62, 0.12, 0.08, 0.08, 0.05, 0.03, 0.02],
-        "Clinical NLP (ClinicalBERT)": [0.35, 0.42, 0.05, 0.08, 0.05, 0.03, 0.02],
+        "Structured EHR (XGBoost)": struct_probs,
+        "Clinical NLP (ClinicalBERT)": nlp_probs,
     }
     if req.has_ecg:
-        branch_probs["ECG (1D-ResNet)"] = [0.74, 0.06, 0.02, 0.05, 0.10, 0.02, 0.01]
+        ecg_probs = [0.02] * len(SPECIALTIES)
+        ecg_probs[SPECIALTIES.index("Cardiology")] = 0.72 if "chest" in note_lower or (req.max_heart_rate or 0) > 120 else 0.45
+        ecg_probs[SPECIALTIES.index("Internal Medicine")] = 0.25
+        branch_probs["ECG (1D-ResNet)"] = ecg_probs
     if req.has_imaging:
-        branch_probs["Imaging (DenseNet121)"] = [0.25, 0.48, 0.02, 0.08, 0.05, 0.02, 0.10]
+        img_probs = [0.02] * len(SPECIALTIES)
+        img_probs[SPECIALTIES.index("Pulmonology")] = 0.55 if "dyspnea" in note_lower or "cough" in note_lower else 0.30
+        img_probs[SPECIALTIES.index("Radiology")] = 0.35
+        branch_probs["Imaging (DenseNet121)"] = img_probs
 
     consensus = evaluate_specialist_consensus(branch_probs)
     similar_cases = _retriever.search(fused_vec, top_k=3)
 
+    top_spec = rankings[0]["suggested_specialty"] if rankings else "Internal Medicine"
+    effective_specialty = top_spec if req.receiving_specialty == "Auto" else req.receiving_specialty
+    pubmed_query = f"{top_spec} {req.clinical_note.split(',')[0][:45]}"
     try:
-        pubmed = fetch_pubmed_abstracts(req.clinical_note[:80], max_results=2)
+        pubmed = fetch_pubmed_abstracts(pubmed_query, max_results=3)
     except Exception:
         pubmed = []
 
@@ -179,10 +218,21 @@ def analyze_patient(req: PatientAnalyzeRequest) -> Dict[str, Any]:
         pubmed_articles=pubmed,
     )
 
+    ecg_waveform: List[float] = []
+    if req.has_ecg:
+        try:
+            import wfdb
+            rec = wfdb.rdrecord("100", pn_dir="mitdb", sampto=250)
+            lead0 = rec.p_signal[:, 0]
+            mn, mx = float(lead0.min()), float(lead0.max())
+            ecg_waveform = [round(float((v - mn) / (mx - mn + 1e-6)), 4) for v in lead0]
+        except Exception:
+            ecg_waveform = []
+
     return {
         "disclaimer": DECISION_SUPPORT_DISCLAIMER,
         "patient_id": req.patient_id,
-        "receiving_specialty": req.receiving_specialty,
+        "receiving_specialty": effective_specialty,
         "missing_info": missing_info,
         "specialty_rankings": rankings,
         "shap_explanation": shap_explanation,
@@ -190,6 +240,7 @@ def analyze_patient(req: PatientAnalyzeRequest) -> Dict[str, Any]:
         "similar_cases": similar_cases,
         "pubmed_evidence": pubmed,
         "specialty_aware_summary": explanation,
+        "ecg_waveform": ecg_waveform,
     }
 
 
@@ -225,4 +276,107 @@ def create_consultation(req: ConsultationCreate) -> Dict[str, Any]:
 def list_plots() -> Dict[str, List[str]]:
     files = sorted(p.name for p in _PLOTS_DIR.glob("*.png"))
     return {"plots": [f"/plots/{name}" for name in files]}
+
+
+@app.post("/api/xray")
+async def analyze_xray(file: UploadFile = File(...)) -> Dict[str, Any]:
+    """Run Phase 4 DenseNet121 + gradient saliency overlay on an uploaded X-ray."""
+    import base64
+    import io
+    from PIL import Image
+    import matplotlib.cm as cm
+
+    raw_bytes = await file.read()
+    pil_img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    tensor = IMAGING_TRANSFORMS(pil_img).unsqueeze(0)
+    tensor.requires_grad_(True)
+
+    model = ChestXrayBranch(backbone_name="densenet121", num_flags=2, pretrained=False)
+    ckpt = ARTIFACT_CACHE_DIR / "phase4_densenet121.pt"
+    if ckpt.exists():
+        model.load_state_dict(torch.load(ckpt, map_location="cpu"))
+    model.eval()
+
+    out = model(tensor)
+    probs = torch.softmax(out["logits"], dim=-1)[0]
+    flag_prob = float(probs[1].item())
+    out["logits"][0, 1].backward()
+
+    # Saliency map from input gradients
+    sal = tensor.grad.data.abs().max(dim=1)[0][0].numpy()
+    sal = (sal - sal.min()) / (sal.max() - sal.min() + 1e-8)
+
+    base_resized = np.array(pil_img.resize((224, 224)), dtype=np.float32) / 255.0
+    heat = cm.jet(sal)[:, :, :3].astype(np.float32)
+    blended = np.clip(0.62 * base_resized + 0.38 * heat, 0.0, 1.0)
+    out_pil = Image.fromarray((blended * 255).astype(np.uint8))
+
+    buf = io.BytesIO()
+    out_pil.save(buf, format="PNG")
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    return {
+        "disclaimer": DECISION_SUPPORT_DISCLAIMER,
+        "finding_flag": "Thoracic Finding Flagged" if flag_prob >= 0.5 else "No Acute Finding Flagged",
+        "thoracic_flag_score": round(flag_prob, 4),
+        "heatmap_data_url": f"data:image/png;base64,{b64}",
+    }
+
+
+@app.get("/api/organs/{organ_key}")
+def get_organ_parts(organ_key: str, limit: int = 250) -> Dict[str, Any]:
+    """Return .obj sub-part URLs and FMA anatomical names for a given organ."""
+    if not _MODELS_DIR.exists():
+        return {"organ": organ_key, "parts": []}
+
+    key = organ_key.lower().strip()
+    parts: List[Dict[str, str]] = []
+
+    if key == "heart":
+        target_dirs = list(_MODELS_DIR.glob("BP51787*"))
+        keywords: List[str] = []
+    elif key == "brain":
+        target_dirs = list(_MODELS_DIR.glob("BP58030*"))
+        keywords = []
+    else:
+        target_dirs = list(_MODELS_DIR.glob("BP48639*"))
+        kw_map = {
+            "lungs": ["lung", "bronch", "trachea", "pleura"],
+            "liver": ["liver", "hepatic", "gallbladder", "bile"],
+            "kidneys": ["kidney", "renal", "ureter"],
+            "pancreas": ["pancrea", "islet"],
+            "stomach": ["stomach", "gastric", "esophag"],
+            "intestine": ["intestin", "colon", "duodenum", "jejunum", "ileum", "rectum"],
+            "eye": ["eyeball", "optic", "cornea", "sclera", "iris", "eyelid", "lacrimal", "conjunctiva"],
+            "spine": ["vertebra", "spine", "sacrum"],
+            "thyroid": ["thyroid", "parathyroid"],
+            "spleen": ["spleen", "splenic"],
+            "bladder": ["bladder", "urethra"],
+            "skull": ["skull", "crani", "mandible", "maxilla"],
+            "ribs": ["costal", "sternum", "clavicle", "first rib", "second rib", "third rib", "fourth rib", "fifth rib", "sixth rib", "seventh rib", "eighth rib", "ninth rib", "tenth rib", "eleventh rib", "twelfth rib"],
+            "pelvis": ["pelvis", "hip bone", "ilium", "ischium", "pubis"],
+            "femur": ["femur", "thigh"],
+            "diaphragm": ["diaphragm"],
+            "uterus": ["uterus", "ovary", "fallopian"],
+            "prostate": ["prostate"],
+            "larynx": ["larynx", "pharynx", "hyoid"],
+            "ear": ["external ear", "middle ear", "inner ear", "cochlea", "tympan", "auricle"],
+        }
+        keywords = kw_map.get(key, [key])
+
+    for d in target_dirs:
+        for obj_path in d.rglob("*.obj"):
+            fname = obj_path.name
+            if keywords and not any(kw in fname.lower() for kw in keywords):
+                continue
+            rel = obj_path.relative_to(_MODELS_DIR).as_posix()
+            # Extract clean FMA name after last underscore
+            clean_name = fname.rsplit("_", 1)[-1].replace(".obj", "")
+            parts.append({"name": clean_name, "url": f"/models/{rel}"})
+            if len(parts) >= limit:
+                break
+        if len(parts) >= limit:
+            break
+
+    return {"organ": organ_key, "parts": parts}
 

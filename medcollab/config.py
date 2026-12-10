@@ -6,8 +6,10 @@ artifacts (never raw bulk datasets), and decision-support framing constants.
 """
 
 from pathlib import Path
+from dotenv import load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(PROJECT_ROOT / ".env")
 ARTIFACT_CACHE_DIR = PROJECT_ROOT / "artifacts_cache"
 ARTIFACT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 DEFAULT_SYNTHEA_DIR = PROJECT_ROOT / "synthea"
@@ -21,6 +23,23 @@ SPECIALTIES = [
     "Emergency / Critical Care",
     "Neurology",
     "Radiology",
+    "Gastroenterology",
+    "Nephrology",
+    "Ophthalmology",
+    "Orthopedics",
+    "Urology",
+    "Hematology",
+    "ENT / Otolaryngology",
+    "Dermatology",
+    "Obstetrics / Gynecology",
+    "Psychiatry / Psychology",
+    "Oncology",
+    "Rheumatology",
+    "Pediatrics / Neonatology",
+    "Surgery",
+    "Neurosurgery",
+    "Physical Medicine / Rehab",
+    "Allergy / Immunology",
 ]
 
 SPECIALTY_TO_ID = {name: idx for idx, name in enumerate(SPECIALTIES)}

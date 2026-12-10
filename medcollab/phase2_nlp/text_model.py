@@ -88,8 +88,11 @@ def train_and_evaluate_text_branch(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     tokenizer = AutoTokenizer.from_pretrained(model_name)
 
+    from collections import Counter
+    counts = Counter(labels)
+    use_stratify = labels if all(c >= 2 for c in counts.values()) else None
     X_train, X_test, y_train, y_test = train_test_split(
-        texts, labels, test_size=0.2, random_state=42, stratify=labels
+        texts, labels, test_size=0.2, random_state=42, stratify=use_stratify
     )
 
     train_ds = ClinicalTextDataset(X_train, y_train, tokenizer, max_length=128)
