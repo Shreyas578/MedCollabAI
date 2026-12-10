@@ -9,15 +9,18 @@ Exposes endpoints for:
 """
 
 from typing import Any, Dict, List, Optional
+from secrets import token_urlsafe
+from time import monotonic
 import joblib
 import numpy as np
 import pandas as pd
 import torch
-from fastapi import FastAPI, File, UploadFile
+from fastapi import FastAPI, File, UploadFile, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from medcollab.db.consult_review import ReviewConflict, recommendations, review_state
 from medcollab.config import ARTIFACT_CACHE_DIR, DECISION_SUPPORT_DISCLAIMER, EMBEDDING_DIMS, SPECIALTIES
 from medcollab.db.mysql_store import (
     authenticate_user,
@@ -25,7 +28,8 @@ from medcollab.db.mysql_store import (
     list_cases_for_specialty,
     register_user,
     save_appointment,
-    save_patient_case,
+    visits_for, update_question, opinion_case, request_opinion, specialty_opinions, answer_opinion,
+    save_patient_case, change_review, patient_next_steps,
 )
 from medcollab.phase1_structured.missing_info_detector import MissingInfoDetector
 from medcollab.phase2_nlp.pubmed_stream import fetch_pubmed_abstracts
@@ -428,6 +432,8 @@ class AppointmentCreate(BaseModel):
     patient_phone: str
     specialty: str
     appointment_time: str
+    patient_email: str = ""
+    bring_items: str = ""
 
 
 class SignupRequest(BaseModel):
@@ -438,10 +444,57 @@ class SignupRequest(BaseModel):
     specialty: str = "Cardiology"
 
 
+_sessions = {}
+
+
+def with_session(result):
+    if result.get("ok"):
+        for expired in [key for key, (_, end) in _sessions.copy().items() if end <= monotonic()]:
+            _sessions.pop(expired, None)
+        token = token_urlsafe(32)
+        _sessions[token] = (result["user"], monotonic() + 8 * 3600)
+        result["visit_token"] = token
+    return result
+
+
+def visit_user(authorization):
+    token = (authorization or "").removeprefix("Bearer ")
+    user, expiry = _sessions.get(token, (None, 0))
+    if expiry <= monotonic():
+        _sessions.pop(token, None)
+        raise HTTPException(401, "Sign in again to access visits.")
+    return user
+
+
+class VisitQuestion(BaseModel):
+    question: str
+
+
+@app.get("/api/visits")
+def list_visits(patient_id: Optional[str] = None, authorization: Optional[str] = Header(None)):
+    user = visit_user(authorization)
+    if user["role"] not in ("specialist", "patient"):
+        raise HTTPException(403)
+    return {"visits": visits_for(user["email"].lower(), user["role"], patient_id)}
+
+
+@app.put("/api/visits/{visit_id}/question")
+def save_question(visit_id: int, req: VisitQuestion, authorization: Optional[str] = Header(None)):
+    user = visit_user(authorization)
+    question = req.question.strip()
+    if user["role"] != "patient":
+        raise HTTPException(403)
+    if not 1 <= len(question) <= 500:
+        raise HTTPException(422, "Enter a question of up to 500 characters.")
+    if not update_question(visit_id, user["email"].lower(), question):
+        raise HTTPException(404)
+    return {"ok": True}
+
+
 @app.post("/api/signup")
 def signup(req: SignupRequest) -> Dict[str, Any]:
     spec = "All" if req.role == "diagnostic" else req.specialty
-    return register_user(req.email, req.password, req.role, spec, req.name)
+    return with_session(register_user(req.email, req.password, req.role, spec, req.name))
 
 
 @app.post("/api/login")
@@ -449,7 +502,7 @@ def login(req: LoginRequest) -> Dict[str, Any]:
     user = authenticate_user(req.email, req.password)
     if not user:
         return {"ok": False, "error": "Invalid email or password"}
-    return {"ok": True, "user": user}
+    return with_session({"ok": True, "user": user})
 
 
 @app.post("/api/cases")
@@ -464,7 +517,12 @@ def get_cases(specialty: str) -> Dict[str, Any]:
 
 
 @app.post("/api/appointments")
-def schedule_appointment(req: AppointmentCreate) -> Dict[str, Any]:
+def schedule_appointment(req: AppointmentCreate, authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+    clinician = {}
+    if authorization or req.patient_email or req.bring_items:
+        clinician = visit_user(authorization)
+        if clinician["role"] != "specialist" or clinician["specialty"] != req.specialty:
+            raise HTTPException(403)
     import os
     sid = os.environ.get("TWILIO_ACCOUNT_SID")
     token = os.environ.get("TWILIO_AUTH_TOKEN")
@@ -482,7 +540,10 @@ def schedule_appointment(req: AppointmentCreate) -> Dict[str, Any]:
         except Exception as exc:
             sms_status = f"SMS Fallback ({exc})"
 
-    appt = save_appointment({**req.model_dump(), "sms_status": sms_status})
+    appt = save_appointment({**req.model_dump(), "sms_status": sms_status,
+                             "patient_email": req.patient_email.strip().lower(),
+                             "clinician_email": clinician.get("email", "").lower(),
+                             "clinician_name": clinician.get("name", "")})
     return {"ok": True, "appointment": appt, "sms_status": sms_status}
 
 
@@ -543,3 +604,96 @@ def get_organ_parts(organ_key: str, limit: int = 250) -> Dict[str, Any]:
 
     return {"organ": organ_key, "parts": parts}
 
+
+class OpinionRequest(BaseModel):
+    case_id: int
+    recipient: str
+    question: str
+
+
+class OpinionReport(BaseModel):
+    opinion: str
+    next_steps: str
+    medication: str = ""
+
+
+def opinion_specialist(authorization):
+    user = visit_user(authorization)
+    if user["role"] != "specialist":
+        raise HTTPException(403)
+    return user
+
+
+@app.get("/api/opinions")
+def opinion_list(authorization: Optional[str] = Header(None)):
+    rows = specialty_opinions(opinion_specialist(authorization)["specialty"])
+    for row in rows:
+        row["review"] = review_state(row)
+        row.pop("review_json", None)
+        row["recommendations"] = recommendations(row)
+    return rows
+
+
+@app.post("/api/opinions")
+def new_opinion(req: OpinionRequest, authorization: Optional[str] = Header(None)):
+    user = opinion_specialist(authorization)
+    case = opinion_case(req.case_id)
+    if not case or case["specialty"] != user["specialty"]:
+        raise HTTPException(404)
+    if req.recipient not in SPECIALTIES or req.recipient == user["specialty"] or not req.question.strip():
+        raise HTTPException(422, "Choose another specialty and enter a consult question.")
+    if not request_opinion(case, req.recipient, user["name"], req.question.strip()):
+        raise HTTPException(409, "This case already has a consult with that specialty.")
+    return {"ok": True}
+
+
+@app.get("/api/opinions/{opinion_id}/record")
+def shared_record(opinion_id: int, authorization: Optional[str] = Header(None)):
+    user = opinion_specialist(authorization)
+    item = next((o for o in specialty_opinions(user["specialty"]) if o["id"] == opinion_id), None)
+    case = opinion_case(item["case_id"]) if item else None
+    if not case:
+        raise HTTPException(404)
+    return {key: case.get(key) for key in ("original_doc_name", "original_doc_text", "report_html", "summary_text")}
+
+
+@app.put("/api/opinions/{opinion_id}")
+def complete_opinion(opinion_id: int, req: OpinionReport, authorization: Optional[str] = Header(None)):
+    user = opinion_specialist(authorization)
+    if not req.opinion.strip() or not req.next_steps.strip():
+        raise HTTPException(422, "Enter your opinion and next steps.")
+    if not answer_opinion(opinion_id, user["specialty"], user["name"], req.opinion.strip(),
+                          req.next_steps.strip(), req.medication.strip()):
+        raise HTTPException(409, "This consult is unavailable or already answered.")
+    return {"ok": True}
+
+class ConsultReview(BaseModel):
+    version: int
+    action: str
+    key: str = ""
+    text: str = ""
+    owner: str = ""
+    due: str = ""
+    email: str = ""
+
+
+@app.post("/api/opinions/{opinion_id}/review")
+def review_consult(opinion_id: int, req: ConsultReview, authorization: Optional[str] = Header(None)):
+    user = opinion_specialist(authorization)
+    try:
+        change_review(opinion_id, user, req.model_dump())
+    except (PermissionError, LookupError):
+        raise HTTPException(404, "Consult unavailable.")
+    except ReviewConflict as exc:
+        raise HTTPException(409, str(exc))
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    return {"ok": True}
+
+
+@app.get("/api/next-steps")
+def next_steps(authorization: Optional[str] = Header(None)):
+    user = visit_user(authorization)
+    if user["role"] != "patient":
+        raise HTTPException(403)
+    return patient_next_steps(user["email"].lower())

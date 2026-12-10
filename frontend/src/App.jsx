@@ -1,6 +1,11 @@
-import React, { useEffect, useRef, useState } from 'react'
-import { Activity, AlertTriangle, CheckCircle2, FileText, GitMerge, Search, Users } from 'lucide-react'
-import Organ3DViewer from './Organ3DViewer.jsx'
+import React, { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import { Activity, AlertTriangle, ArrowRight, CalendarDays, CheckCircle2, ClipboardList, FileText, GitMerge, HeartPulse, Layers, Phone, Search, Stethoscope, Users } from 'lucide-react'
+import SpecialistConsults from './SpecialistConsults.jsx'
+import { PatientNextSteps } from './CarePlan.jsx'
+import VisitPreparation from './VisitPreparation.jsx'
+import { AccessPortal, PortalHeader, WorkspaceTitle } from './Portal.jsx'
+
+const Organ3DViewer = lazy(() => import('./Organ3DViewer.jsx'))
 
 const SPECIALTIES = [
   'Cardiology',
@@ -31,16 +36,11 @@ const SPECIALTIES = [
 
 export default function App() {
   const [user, setUser] = useState(null)
-  const [authMode, setAuthMode] = useState('login')
-  const [signupName, setSignupName] = useState('')
-  const [signupRole, setSignupRole] = useState('specialist')
-  const [signupSpec, setSignupSpec] = useState('Cardiology')
-  const [loginEmail, setLoginEmail] = useState('diagnostic@medcollab.ai')
-  const [loginPassword, setLoginPassword] = useState('diag123')
-  const [loginError, setLoginError] = useState('')
-
   const [specialistCases, setSpecialistCases] = useState([])
+  const [casesError, setCasesError] = useState('')
   const [selectedCase, setSelectedCase] = useState(null)
+  const [visitRevision, setVisitRevision] = useState(0)
+  const [scheduling, setScheduling] = useState(false)
   const [apptTime, setApptTime] = useState('')
   const [smsStatusMsg, setSmsStatusMsg] = useState('')
 
@@ -252,68 +252,47 @@ export default function App() {
     if (data.ok) setSendStatus(`Sent ${form.patient_id} to ${targetSpec} Specialist Dashboard!`)
   }
 
-  const handleSignup = async () => {
-    setLoginError('')
-    const res = await fetch('/api/signup', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: signupName || 'Dr. Clinician',
-        email: loginEmail,
-        password: loginPassword,
-        role: signupRole,
-        specialty: signupSpec,
-      }),
-    })
-    const data = await res.json()
-    if (!data.ok) {
-      setLoginError(data.error || 'Sign up failed')
-      return
+  async function authenticate(endpoint, credentials) {
+    let data
+    try {
+      const response = await fetch('/api/' + endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(credentials),
+      })
+      data = await response.json()
+    } catch {
+      throw new Error('The clinical service is unavailable. Please try again.')
     }
-    setUser(data.user)
-    if (data.user.role === 'specialist') {
-      const cRes = await fetch(`/api/cases/${encodeURIComponent(data.user.specialty)}`)
-      const cData = await cRes.json()
-      setSpecialistCases(cData.cases || [])
-    }
-  }
-
-  const handleLogin = async (email, password) => {
-    setLoginError('')
-    const res = await fetch('/api/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password }),
-    })
-    const data = await res.json()
-    if (!data.ok) {
-      setLoginError(data.error || 'Login failed')
-      return
-    }
-    setUser(data.user)
-    if (data.user.role === 'specialist') {
-      const cRes = await fetch(`/api/cases/${encodeURIComponent(data.user.specialty)}`)
-      const cData = await cRes.json()
-      setSpecialistCases(cData.cases || [])
-      setSelectedCase(null)
-    }
+    if (!data.ok || !data.user) throw new Error(data.error || 'Unable to access the workspace.')
+    setSelectedCase(null)
+    setSpecialistCases([])
+    setCasesError('')
+    setUser({ ...data.user, visit_token: data.visit_token })
   }
 
   const handleScheduleAppointment = async (e) => {
     e.preventDefault()
     if (!selectedCase || !apptTime) return
-    const res = await fetch('/api/appointments', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        patient_id: selectedCase.patient_id,
-        patient_phone: selectedCase.patient_phone || '+910000000000',
-        specialty: user.specialty,
-        appointment_time: apptTime,
-      }),
-    })
-    const data = await res.json()
-    setSmsStatusMsg(data.sms_status || 'Appointment scheduled.')
+    const fields = new FormData(e.currentTarget)
+    setScheduling(true)
+    try {
+      const res = await fetch('/api/appointments', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + user.visit_token },
+        body: JSON.stringify({
+          patient_id: selectedCase.patient_id, patient_phone: selectedCase.patient_phone || '',
+          specialty: user.specialty, appointment_time: apptTime,
+          patient_email: fields.get('patient_email'), bring_items: fields.get('bring_items'),
+        }),
+      })
+      if (!res.ok) throw new Error()
+      const data = await res.json()
+      setSmsStatusMsg(data.sms_status || 'Appointment scheduled.')
+      setVisitRevision(n => n + 1)
+      setApptTime('')
+    } catch { setSmsStatusMsg('Could not schedule the appointment. Please try again.') }
+    finally { setScheduling(false) }
   }
 
   const applyPreset = (preset) => {
@@ -371,16 +350,22 @@ export default function App() {
   }
 
   useEffect(() => {
+    if (!user) return
+    if (user.role === 'specialist') {
+      let active = true
+      fetch(`/api/cases/${encodeURIComponent(user.specialty)}`)
+        .then(r => { if (!r.ok) throw new Error(); return r.json() })
+        .then(data => { if (active) setSpecialistCases(data.cases || []) })
+        .catch(() => { if (active) setCasesError('Assigned cases could not be loaded.') })
+      return () => { active = false }
+    }
+    if (user.role === 'patient') return
     fetch('/api/consultations')
-      .then((r) => r.json())
-      .then((d) => setConsultations(d.consultations || []))
-      .catch(() => {})
-    fetch('/api/plots')
-      .then((r) => r.json())
-      .then((d) => setPlots(d.plots || []))
+      .then(r => r.json())
+      .then(data => setConsultations(data.consultations || []))
       .catch(() => {})
     runAnalysis()
-  }, [])
+  }, [user])
 
   const submitConsultation = async (e) => {
     e.preventDefault()
@@ -401,112 +386,28 @@ export default function App() {
   }
 
   if (!user) {
-    return (
-      <div style={{ minHeight: '100vh', background: '#0B2B26', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1rem' }}>
-        <div className="card" style={{ maxWidth: '440px', width: '100%' }}>
-          <h2 style={{ fontSize: '1.25rem', marginBottom: '0.25rem' }}>
-            MedCollab AI — {authMode === 'login' ? 'Clinical Login' : 'Create Account'}
-          </h2>
-          <p style={{ fontSize: '0.82rem', color: 'var(--text-muted)', marginBottom: '1rem' }}>
-            {authMode === 'login' ? 'Sign in as a Diagnostic Doctor or Specialty Consultant' : 'Register a new Diagnostic Doctor or Specialist'}
-          </p>
-          {loginError && <div className="badge badge-warn" style={{ marginBottom: '0.75rem' }}>{loginError}</div>}
-          {authMode === 'signup' && (
-            <>
-              <div className="form-group">
-                <label>Full Name</label>
-                <input placeholder="Dr. Jane Doe" value={signupName} onChange={(e) => setSignupName(e.target.value)} />
-              </div>
-              <div className="grid-2">
-                <div className="form-group">
-                  <label>Role</label>
-                  <select value={signupRole} onChange={(e) => setSignupRole(e.target.value)}>
-                    <option value="diagnostic">Diagnostic Doctor</option>
-                    <option value="specialist">Specialist</option>
-                    <option value="patient">Patient</option>
-                  </select>
-                </div>
-                {signupRole === 'specialist' && (
-                  <div className="form-group">
-                    <label>Specialty</label>
-                    <select value={signupSpec} onChange={(e) => setSignupSpec(e.target.value)}>
-                      {SPECIALTIES.map((s) => <option key={s} value={s}>{s}</option>)}
-                    </select>
-                  </div>
-                )}
-                {signupRole === 'patient' && (
-                  <>
-                    <div className="form-group">
-                      <label>Patient ID</label>
-                      <input placeholder="PT-8841" value={form.patient_id} onChange={(e) => setForm({ ...form, patient_id: e.target.value })} />
-                    </div>
-                    <div className="form-group">
-                      <label>Mobile Number (for SMS)</label>
-                      <input placeholder="+919876543210" value={patientPhone} onChange={(e) => setPatientPhone(e.target.value)} />
-                    </div>
-                  </>
-                )}
-              </div>
-            </>
-          )}
-          <div className="form-group">
-            <label>Email</label>
-            <input value={loginEmail} onChange={(e) => setLoginEmail(e.target.value)} />
-          </div>
-          <div className="form-group">
-            <label>Password</label>
-            <input type="password" value={loginPassword} onChange={(e) => setLoginPassword(e.target.value)} />
-          </div>
-          <button className="btn-primary" onClick={() => (authMode === 'login' ? handleLogin(loginEmail, loginPassword) : handleSignup())}>
-            {authMode === 'login' ? 'Sign In' : 'Create Account'}
-          </button>
-          <div style={{ textAlign: 'center', marginTop: '0.65rem', fontSize: '0.8rem' }}>
-            <button type="button" onClick={() => { setAuthMode(authMode === 'login' ? 'signup' : 'login'); setLoginError('') }} style={{ background: 'none', border: 'none', color: '#007A78', fontWeight: 600, cursor: 'pointer' }}>
-              {authMode === 'login' ? 'Need an account? Sign Up' : 'Already have an account? Sign In'}
-            </button>
-          </div>
-          <div style={{ marginTop: '1rem', borderTop: '1px solid #EEF4F3', paddingTop: '0.75rem' }}>
-            <div style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-muted)', marginBottom: '0.4rem' }}>Quick Demo Logins:</div>
-            <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
-              {[
-                ['Diagnostic', 'diagnostic@medcollab.ai', 'diag123'],
-                ['Cardiology', 'cardiology@medcollab.ai', 'spec123'],
-                ['Pulmonology', 'pulmonology@medcollab.ai', 'spec123'],
-                ['Endocrinology', 'endocrinology@medcollab.ai', 'spec123'],
-                ['Neurology', 'neurology@medcollab.ai', 'spec123'],
-              ].map(([lbl, em, pw]) => (
-                <button key={em} type="button" onClick={() => handleLogin(em, pw)} style={{ fontSize: '0.75rem', padding: '0.3rem 0.55rem', borderRadius: '5px', border: '1px solid var(--border-subtle)', background: '#F4F8F7', cursor: 'pointer' }}>
-                  {lbl}
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-      </div>
-    )
+    return <AccessPortal specialties={SPECIALTIES}
+      onLogin={credentials => authenticate('login', credentials)}
+      onSignup={credentials => authenticate('signup', credentials)}
+      patientId={form.patient_id} onPatientId={patient_id => setForm(prev => ({ ...prev, patient_id }))}
+      phone={patientPhone} onPhone={setPatientPhone} />
   }
+
+  const header = <PortalHeader user={user} onLogout={() => setUser(null)} />
+  const viewerFallback = <div className="card full-span" role="status">Loading anatomy viewer…</div>
 
   if (user.role === 'patient') {
     return (
       <div>
-        <header className="topbar">
-          <div>
-            <h1>MedCollab AI — Patient Portal</h1>
-            <div className="subtitle">Signed in as {user.name} • Patient ID: {form.patient_id}</div>
-          </div>
-          <button onClick={() => setUser(null)} style={{ padding: '0.4rem 0.85rem', borderRadius: '6px', border: 'none', background: '#00BFA5', color: '#fff', fontWeight: 600, cursor: 'pointer' }}>
-            Logout
-          </button>
-        </header>
-        <main style={{ maxWidth: '900px', margin: '1.5rem auto', padding: '0 1.5rem' }}>
-          <div className="card">
-            <h2><Users size={18} /> Patient Profile &amp; SMS Notifications</h2>
-            <p style={{ fontSize: '0.9rem', marginBottom: '0.5rem' }}><strong>Patient ID:</strong> {form.patient_id}</p>
-            <p style={{ fontSize: '0.9rem', marginBottom: '0.5rem' }}><strong>Registered Mobile (for Appointment SMS):</strong> {patientPhone}</p>
-            <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-              Your Diagnostic Doctor will run your reports and forward them to the appropriate Specialist. When the Specialist schedules your appointment, an SMS will be sent to {patientPhone}.
-            </p>
-          </div>
+        {header}
+        <main className="workspace-body">
+          <WorkspaceTitle section="Patient" title="Patient portal">Your profile and appointment notifications.</WorkspaceTitle>
+          <PatientNextSteps user={user} />
+          <VisitPreparation user={user} />
+          <section className="card patient-card">
+            <h2><Users size={18} /> Patient profile</h2>
+            <dl className="profile-fields"><div><dt>Name</dt><dd>{user.name}</dd></div><div><dt>Portal email</dt><dd>{user.email}</dd></div></dl>
+          </section>
         </main>
       </div>
     )
@@ -515,63 +416,49 @@ export default function App() {
   if (user.role === 'specialist') {
     return (
       <div>
-        <header className="topbar">
-          <div>
-            <h1>MedCollab AI — {user.specialty} Specialist Dashboard</h1>
-            <div className="subtitle">Signed in as {user.name}</div>
-          </div>
-          <button onClick={() => setUser(null)} style={{ padding: '0.4rem 0.85rem', borderRadius: '6px', border: 'none', background: '#00BFA5', color: '#fff', fontWeight: 600, cursor: 'pointer' }}>
-            Logout
-          </button>
-        </header>
-        <main style={{ maxWidth: '1360px', margin: '1.5rem auto', padding: '0 1.5rem' }}>
+        {header}
+        <main className="workspace-body">
+          <WorkspaceTitle section="Specialist" title={user.specialty + ' workspace'}>Review referred patients and schedule follow-up care.</WorkspaceTitle>
           <div className="card" style={{ marginBottom: '1.25rem' }}>
-            <h2><Users size={18} /> Assigned Patients ({specialistCases.length})</h2>
+            <h2><Users size={18} /> Assigned patients <span className="count">{specialistCases.length}</span></h2>
             <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
               {specialistCases.length === 0 ? (
-                <p style={{ fontSize: '0.88rem', color: 'var(--text-muted)' }}>No patient cases assigned yet. Log in as Diagnostic Doctor and send a case.</p>
+                <p style={{ fontSize: '0.88rem', color: 'var(--text-muted)' }}>{casesError || 'Cases referred to your specialty will appear here.'}</p>
               ) : specialistCases.map((c) => (
-                <div
-                  key={c.id}
-                  onClick={() => { setSelectedCase(c); setSmsStatusMsg('') }}
-                  style={{
-                    padding: '0.75rem 1rem',
-                    borderRadius: '8px',
-                    border: selectedCase?.id === c.id ? '2px solid #00BFA5' : '1px solid var(--border-subtle)',
-                    background: '#F4F8F7',
-                    cursor: 'pointer',
-                    minWidth: '180px',
-                  }}
-                >
-                  <div style={{ fontWeight: 700, color: '#0B2B26' }}>{c.patient_id}</div>
-                  <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>{c.original_doc_name}</div>
-              </div>
+                <button type="button" key={c.id} className="case-choice" aria-pressed={selectedCase?.id === c.id}
+                  onClick={() => { setSelectedCase(c); setSmsStatusMsg(''); setApptTime('') }}>
+                  <FileText size={17} /><span><strong>{c.patient_id}</strong><small>{c.original_doc_name}</small></span><ArrowRight size={15} />
+                </button>
               ))}
             </div>
           </div>
 
+          <SpecialistConsults key={selectedCase?.id || 0} user={user} selectedCase={selectedCase} specialties={SPECIALTIES} />
           {selectedCase && (
-            <div className="results-grid">
+            <div className="results-grid" key={selectedCase.id}>
+              <VisitPreparation user={user} patientId={selectedCase.patient_id} revision={visitRevision} />
               <div className="card">
-                <h2><FileText size={18} /> Original Uploaded Document ({selectedCase.original_doc_name})</h2>
+                <h2><FileText size={18} /> Source document · {selectedCase.original_doc_name}</h2>
                 <pre style={{ whiteSpace: 'pre-wrap', fontSize: '0.82rem', fontFamily: 'inherit', maxHeight: '260px', overflowY: 'auto' }}>
                   {selectedCase.original_doc_text}
                 </pre>
               </div>
               <div className="card">
-                <h2><CheckCircle2 size={18} /> Generated Specialist Report (with Images &amp; Saliency)</h2>
+                <h2><CheckCircle2 size={18} /> Specialist report</h2>
                 <iframe
                   title="Specialist Report"
                   srcDoc={selectedCase.report_html || `<pre>${selectedCase.summary_text}</pre>`}
                   style={{ width: '100%', height: '320px', border: '1px solid var(--border-subtle)', borderRadius: '6px' }}
                 />
               </div>
-              <Organ3DViewer affectedSpecialty={user.specialty} shapExplanation={[]} />
+              <Suspense fallback={viewerFallback}><Organ3DViewer affectedSpecialty={user.specialty} shapExplanation={[]} /></Suspense>
               <div className="card full-span">
-                <h2>Schedule Patient Appointment &amp; Send SMS</h2>
+                <h2><CalendarDays size={18} /> Schedule an appointment</h2>
                 <form onSubmit={handleScheduleAppointment} style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', flexWrap: 'wrap' }}>
-                  <input type="datetime-local" value={apptTime} onChange={(e) => setApptTime(e.target.value)} required style={{ padding: '0.45rem', borderRadius: '6px', border: '1px solid var(--border-subtle)' }} />
-                  <button type="submit" style={{ padding: '0.5rem 1rem', background: '#007A78', color: '#fff', border: 'none', borderRadius: '6px', fontWeight: 600, cursor: 'pointer' }}>
+                  <label className="visit-field">Patient portal email<input type="email" name="patient_email" maxLength={120} required /></label>
+                  <label className="visit-field">What should the patient bring?<textarea name="bring_items" rows={2} maxLength={1500} placeholder="e.g. Your previous ECG report" /></label>
+                  <input aria-label="Appointment date and time" type="datetime-local" value={apptTime} onChange={(e) => setApptTime(e.target.value)} required style={{ padding: '0.45rem', borderRadius: '6px', border: '1px solid var(--border-subtle)' }} />
+                  <button type="submit" disabled={scheduling} style={{ padding: '0.5rem 1rem', background: 'var(--plum)', color: '#fff', border: 'none', borderRadius: '6px', fontWeight: 600, cursor: 'pointer' }}>
                     Schedule &amp; Send SMS ({selectedCase.patient_phone || 'No Phone'})
                   </button>
                   {smsStatusMsg && <span className="badge badge-ok">{smsStatusMsg}</span>}
@@ -586,119 +473,91 @@ export default function App() {
 
   return (
     <div>
-      <header className="topbar">
-        <div>
-          <h1>MedCollab AI</h1>
-          <div className="subtitle">Diagnostic Doctor Workstation • {user.name}</div>
-        </div>
-        <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
-          <span className="badge badge-ok">4-Branch Multimodal Pipeline</span>
-          <button onClick={() => setUser(null)} style={{ padding: '0.35rem 0.75rem', borderRadius: '6px', border: 'none', background: '#16453E', color: '#fff', fontWeight: 600, cursor: 'pointer', fontSize: '0.8rem' }}>
-            Logout
-          </button>
-        </div>
-      </header>
-
-      <div className="disclaimer-banner">
-        DECISION SUPPORT ONLY: Outputs represent statistical flags, specialty rankings, and retrieved evidence for clinician review. They do NOT constitute a medical diagnosis.
-      </div>
-
+      {header}
+      <main className="workspace-body">
+      <WorkspaceTitle section="Diagnostics" title="Diagnostic workspace">Review patient records, compare evidence, and coordinate specialist care.</WorkspaceTitle>
+      <div className="disclaimer-banner"><AlertTriangle size={16} /><span><strong>Decision support only.</strong> Statistical flags and specialty rankings require clinician review and do not constitute a diagnosis.</span></div>
       {analysis && !analysis.error && (
-        <div style={{ maxWidth: '1360px', margin: '1rem auto 0', padding: '0 1.5rem', display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '1rem' }}>
-          <div className="card" style={{ padding: '0.85rem 1rem' }}>
-            <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 600 }}>RECORD COMPLETENESS</div>
-            <div style={{ fontSize: '1.35rem', fontWeight: 700, color: '#007A78' }}>{Math.round(analysis.missing_info.completeness_score * 100)}%</div>
-          </div>
-          <div className="card" style={{ padding: '0.85rem 1rem' }}>
-            <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 600 }}>PRIMARY CONSULT</div>
-            <div style={{ fontSize: '1.15rem', fontWeight: 700, color: '#0B2B26' }}>{analysis.specialty_rankings?.[0]?.suggested_specialty || '—'}</div>
-          </div>
-          <div className="card" style={{ padding: '0.85rem 1rem' }}>
-            <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 600 }}>CONSENSUS STATUS</div>
-            <div style={{ fontSize: '1.05rem', fontWeight: 700, color: analysis.consensus?.consensus_status === 'ALIGNED' ? '#065F46' : '#B45309' }}>
-              {analysis.consensus?.consensus_status || '—'}
-            </div>
-          </div>
-          <div className="card" style={{ padding: '0.85rem 1rem' }}>
-            <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 600 }}>ACTIVE MODALITIES</div>
-            <div style={{ fontSize: '1.15rem', fontWeight: 700, color: '#007A78' }}>
-              {2 + (form.has_ecg ? 1 : 0) + (form.has_imaging ? 1 : 0)} / 4 Branches
-            </div>
-          </div>
+        <div className="metrics-grid">
+          {[
+            [ClipboardList, 'Record completeness', Math.round(analysis.missing_info.completeness_score * 100) + '%'],
+            [Stethoscope, 'Primary consult', analysis.specialty_rankings?.[0]?.suggested_specialty || '—'],
+            [GitMerge, 'Consensus status', analysis.consensus?.consensus_status?.replaceAll('_', ' ').toLowerCase() || '—'],
+            [Layers, 'Active modalities', (2 + Number(form.has_ecg) + Number(form.has_imaging)) + ' / 4'],
+          ].map(([Icon, label, value]) => <div className="metric" key={label}><div><Icon size={16} />{label}</div><strong>{value}</strong></div>)}
         </div>
       )}
+      <div className="container">
 
-      <main className="container">
-        {/* Left: Multimodal Patient Intake */}
+        {/* Left: Patient intake */}
         <section className="card">
-          <h2><Activity size={18} /> Multimodal Patient Intake</h2>
+          <h2><Activity size={18} /> Patient intake</h2>
           <div className="form-group" style={{ marginBottom: '0.75rem' }}>
-            <label>Upload Patient Report (.pdf / .docx / .txt / .json)</label>
-            <input type="file" accept=".pdf,.docx,.txt,.json,.csv" onChange={handleReportUpload} />
+            <label htmlFor="intake-upload-patient-report">Upload patient report</label>
+            <input id="intake-upload-patient-report" type="file" accept=".pdf,.docx,.txt,.json,.csv" onChange={handleReportUpload} />
           </div>
-          <div style={{ display: 'flex', gap: '0.4rem', marginBottom: '0.85rem', flexWrap: 'wrap' }}>
-            <button type="button" onClick={() => applyPreset('cardiac')} style={{ fontSize: '0.75rem', padding: '0.3rem 0.55rem', borderRadius: '5px', border: '1px solid var(--border-subtle)', background: '#F4F8F7', cursor: 'pointer' }}>Acute Chest Pain</button>
-            <button type="button" onClick={() => applyPreset('endo')} style={{ fontSize: '0.75rem', padding: '0.3rem 0.55rem', borderRadius: '5px', border: '1px solid var(--border-subtle)', background: '#F4F8F7', cursor: 'pointer' }}>Uncontrolled Diabetes</button>
-            <button type="button" onClick={() => applyPreset('pulm')} style={{ fontSize: '0.75rem', padding: '0.3rem 0.55rem', borderRadius: '5px', border: '1px solid var(--border-subtle)', background: '#F4F8F7', cursor: 'pointer' }}>Respiratory Distress</button>
+          <div className="preset-list"><span>Case presets</span>
+            {[['cardiac', 'Acute chest pain'], ['endo', 'Uncontrolled diabetes'], ['pulm', 'Respiratory distress']].map(([id, label]) =>
+              <button type="button" key={id} onClick={() => applyPreset(id)}>{label}</button>)}
           </div>
           <form onSubmit={runAnalysis}>
             <div className="grid-2">
               <div className="form-group">
-                <label>Patient ID</label>
-                <input value={form.patient_id} onChange={(e) => setForm({ ...form, patient_id: e.target.value })} />
+                <label htmlFor="intake-patient-id">Patient ID</label>
+                <input id="intake-patient-id" value={form.patient_id} onChange={(e) => setForm({ ...form, patient_id: e.target.value })} />
               </div>
               <div className="form-group">
-                <label>Patient Phone (for SMS)</label>
-                <input value={patientPhone} onChange={(e) => setPatientPhone(e.target.value)} />
+                <label htmlFor="intake-patient-phone-for-sms">Patient Phone (for SMS)</label>
+                <input id="intake-patient-phone-for-sms" value={patientPhone} onChange={(e) => setPatientPhone(e.target.value)} />
               </div>
               <div className="form-group">
-                <label>Age</label>
-                <input type="number" value={form.age} onChange={(e) => setForm({ ...form, age: e.target.value })} />
+                <label htmlFor="intake-age">Age</label>
+                <input id="intake-age" type="number" value={form.age} onChange={(e) => setForm({ ...form, age: e.target.value })} />
               </div>
               <div className="form-group">
-                <label>Systolic BP (mmHg)</label>
-                <input type="number" value={form.systolic_bp} onChange={(e) => setForm({ ...form, systolic_bp: e.target.value })} />
+                <label htmlFor="intake-systolic-bp-mmhg">Systolic BP (mmHg)</label>
+                <input id="intake-systolic-bp-mmhg" type="number" value={form.systolic_bp} onChange={(e) => setForm({ ...form, systolic_bp: e.target.value })} />
               </div>
               <div className="form-group">
-                <label>Cholesterol (mg/dL)</label>
-                <input type="number" value={form.cholesterol} onChange={(e) => setForm({ ...form, cholesterol: e.target.value })} />
+                <label htmlFor="intake-cholesterol-mg-dl">Cholesterol (mg/dL)</label>
+                <input id="intake-cholesterol-mg-dl" type="number" value={form.cholesterol} onChange={(e) => setForm({ ...form, cholesterol: e.target.value })} />
               </div>
               <div className="form-group">
-                <label>Fasting Glucose</label>
-                <input type="number" value={form.fasting_glucose} onChange={(e) => setForm({ ...form, fasting_glucose: e.target.value })} />
+                <label htmlFor="intake-fasting-glucose">Fasting Glucose</label>
+                <input id="intake-fasting-glucose" type="number" value={form.fasting_glucose} onChange={(e) => setForm({ ...form, fasting_glucose: e.target.value })} />
               </div>
               <div className="form-group">
-                <label>Max Heart Rate (bpm)</label>
-                <input type="number" value={form.max_heart_rate} onChange={(e) => setForm({ ...form, max_heart_rate: e.target.value })} />
+                <label htmlFor="intake-max-heart-rate-bpm">Max Heart Rate (bpm)</label>
+                <input id="intake-max-heart-rate-bpm" type="number" value={form.max_heart_rate} onChange={(e) => setForm({ ...form, max_heart_rate: e.target.value })} />
               </div>
               <div className="form-group">
-                <label>HbA1c (% — leave blank to test missing-info)</label>
-                <input type="number" step="0.1" value={form.hba1c} onChange={(e) => setForm({ ...form, hba1c: e.target.value })} />
+                <label htmlFor="intake-hba-c">HbA1c (%)</label>
+                <input id="intake-hba-c" type="number" step="0.1" value={form.hba1c} onChange={(e) => setForm({ ...form, hba1c: e.target.value })} />
               </div>
             </div>
 
             <div className="form-group">
-              <label>Receiving Specialty (for Specialty-Aware Summary)</label>
-              <select value={form.receiving_specialty} onChange={(e) => setForm({ ...form, receiving_specialty: e.target.value })}>
+              <label htmlFor="intake-receiving-specialty">Receiving specialty</label>
+              <select id="intake-receiving-specialty" value={form.receiving_specialty} onChange={(e) => setForm({ ...form, receiving_specialty: e.target.value })}>
                 <option value="Auto">Auto (Model&apos;s #1 Ranked Specialist)</option>
                 {SPECIALTIES.map((s) => <option key={s} value={s}>{s}</option>)}
               </select>
             </div>
 
             <div className="form-group">
-              <label>Clinical Note (Phase 2 NLP)</label>
-              <textarea rows={3} value={form.clinical_note} onChange={(e) => setForm({ ...form, clinical_note: e.target.value })} />
+              <label htmlFor="intake-clinical-note">Clinical note</label>
+              <textarea id="intake-clinical-note" rows={3} value={form.clinical_note} onChange={(e) => setForm({ ...form, clinical_note: e.target.value })} />
             </div>
 
             <div className="grid-2" style={{ marginBottom: '0.75rem', fontSize: '0.85rem' }}>
-              <label><input type="checkbox" checked={form.has_ecg} onChange={(e) => setForm({ ...form, has_ecg: e.target.checked })} /> Include 12-Lead ECG (Phase 3)</label>
-              <label><input type="checkbox" checked={form.has_imaging} onChange={(e) => setForm({ ...form, has_imaging: e.target.checked })} /> Include Chest X-Ray (Phase 4)</label>
+              <label><input type="checkbox" checked={form.has_ecg} onChange={(e) => setForm({ ...form, has_ecg: e.target.checked })} /> Include 12-lead ECG</label>
+              <label><input type="checkbox" checked={form.has_imaging} onChange={(e) => setForm({ ...form, has_imaging: e.target.checked })} /> Include chest X-ray</label>
             </div>
 
             {form.has_imaging && (
               <div className="form-group">
-                <label>Upload Chest X-Ray (Phase 4 Saliency)</label>
-                <input type="file" accept="image/*" onChange={handleXrayUpload} />
+                <label htmlFor="intake-upload-chest-x-ray">Upload chest X-ray</label>
+                <input id="intake-upload-chest-x-ray" type="file" accept="image/*" onChange={handleXrayUpload} />
               </div>
             )}
 
@@ -712,14 +571,14 @@ export default function App() {
         <section className="results-grid">
           {/* Missing-Info Detector */}
           <div className="card">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem' }}>
-              <h2 style={{ marginBottom: 0 }}><AlertTriangle size={18} /> Missing-Info Detector (Phase 1)</h2>
+            <div className="result-heading">
+              <h2><ClipboardList size={18} /> Record review</h2>
               {analysis && !analysis.error && (
                 <div style={{ display: 'flex', gap: '0.4rem' }}>
-                  <button type="button" onClick={sendCaseToSpecialist} style={{ fontSize: '0.75rem', padding: '0.3rem 0.6rem', background: '#007A78', color: '#fff', border: 'none', borderRadius: '5px', cursor: 'pointer' }}>
+                  <button type="button" onClick={sendCaseToSpecialist} style={{ fontSize: '0.75rem', padding: '0.3rem 0.6rem', background: 'var(--plum)', color: '#fff', border: 'none', borderRadius: '5px', cursor: 'pointer' }}>
                     Send to Specialist
                   </button>
-                  <button type="button" onClick={downloadReport} style={{ fontSize: '0.75rem', padding: '0.3rem 0.6rem', background: '#0B2B26', color: '#fff', border: 'none', borderRadius: '5px', cursor: 'pointer' }}>
+                  <button type="button" onClick={downloadReport} style={{ fontSize: '0.75rem', padding: '0.3rem 0.6rem', background: 'var(--ink)', color: '#fff', border: 'none', borderRadius: '5px', cursor: 'pointer' }}>
                     Export Report
                   </button>
               </div>
@@ -746,7 +605,7 @@ export default function App() {
 
           {/* Specialty Ranker + SHAP */}
           <div className="card">
-            <h2><CheckCircle2 size={18} /> Specialty Ranker & SHAP Explainability</h2>
+            <h2><CheckCircle2 size={18} /> Specialty rankings & drivers</h2>
             {analysis?.specialty_rankings?.map((r) => (
               <div className="rank-row" key={r.rank}>
                 <span><strong>#{r.rank}</strong> {r.suggested_specialty}</span>
@@ -779,15 +638,15 @@ export default function App() {
             )}
           </div>
 
-          <Organ3DViewer
+          <Suspense fallback={viewerFallback}><Organ3DViewer
             ref={viewerRef}
             affectedSpecialty={form.receiving_specialty !== 'Auto' ? form.receiving_specialty : analysis?.specialty_rankings?.[0]?.suggested_specialty}
             shapExplanation={analysis?.shap_explanation || []}
-          />
+          /></Suspense>
 
           {form.has_ecg && analysis?.ecg_waveform?.length > 0 && (
             <div className="card full-span">
-              <h2>Streamed MIT-BIH ECG Lead-I Waveform (Phase 3)</h2>
+              <h2><HeartPulse size={18} /> MIT-BIH ECG · Lead I</h2>
               <svg viewBox="0 0 600 80" style={{ width: '100%', height: '80px', background: '#0F172A', borderRadius: '6px' }}>
                 <polyline
                   fill="none"
@@ -803,7 +662,7 @@ export default function App() {
 
           {/* Explainable Consensus Engine */}
           <div className="card full-span">
-            <h2><GitMerge size={18} /> Explainable Consensus Engine (Phase 5)</h2>
+            <h2><GitMerge size={18} /> Cross-modality consensus</h2>
             {analysis?.consensus && (
               <div>
                 <div style={{ display: 'flex', gap: '1rem', alignItems: 'center', marginBottom: '0.75rem' }}>
@@ -828,7 +687,7 @@ export default function App() {
 
           {/* Specialty-Aware Summary & RAG */}
           <div className="card">
-            <h2><FileText size={18} /> Specialty-Aware Summary & PubMed Evidence</h2>
+            <h2><FileText size={18} /> Clinical summary & evidence</h2>
             <pre style={{ whiteSpace: 'pre-wrap', fontSize: '0.82rem', fontFamily: 'inherit', color: 'var(--text-main)', marginBottom: '0.75rem' }}>
               {analysis?.specialty_aware_summary || 'Run pipeline to generate summary.'}
             </pre>
@@ -839,7 +698,7 @@ export default function App() {
               </div>
                 {analysis.pubmed_evidence.map((art) => (
                   <div key={art.pmid} style={{ fontSize: '0.78rem', marginBottom: '0.4rem' }}>
-                    <a href={`https://pubmed.ncbi.nlm.nih.gov/${art.pmid}/`} target="_blank" rel="noreferrer" style={{ color: '#007A78', fontWeight: 600 }}>
+                    <a href={`https://pubmed.ncbi.nlm.nih.gov/${art.pmid}/`} target="_blank" rel="noreferrer" style={{ color: 'var(--plum)', fontWeight: 600 }}>
                       PMID {art.pmid}
                     </a>: {art.title}
               </div>
@@ -850,7 +709,7 @@ export default function App() {
 
           {/* Similar Cases & Timeline */}
           <div className="card">
-            <h2><Search size={18} /> Similar Cases (FAISS) & <Users size={18} /> Collaboration Timeline</h2>
+            <h2><Search size={18} /> Similar cases & consultations</h2>
             <div style={{ marginBottom: '1rem' }}>
               {analysis?.similar_cases?.map((c) => (
                 <div key={c.case_id} className="rank-row">
@@ -879,6 +738,7 @@ export default function App() {
             ))}
           </div>
         </section>
+      </div>
       </main>
     </div>
   )

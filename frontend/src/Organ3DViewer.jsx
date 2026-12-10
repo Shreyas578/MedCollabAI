@@ -64,6 +64,7 @@ const Organ3DViewer = forwardRef(function Organ3DViewer({ affectedSpecialty, sha
   const [theme, setTheme] = useState('anatomical')
   const [opacity, setOpacity] = useState(1.0)
   const [partsCount, setPartsCount] = useState(0)
+  const [viewerMessage, setViewerMessage] = useState('')
   const [loading, setLoading] = useState(false)
   const [selectedPart, setSelectedPart] = useState(null)
   const [hoveredPart, setHoveredPart] = useState(null)
@@ -98,11 +99,28 @@ const Organ3DViewer = forwardRef(function Organ3DViewer({ affectedSpecialty, sha
     camera.position.set(110, 75, 130)
     cameraRef.current = camera
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true })
+    setViewerMessage('')
+    setPartsCount(0)
+    let renderer
+    try {
+      renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true })
+    } catch {
+      setLoading(false)
+      setViewerMessage('3D viewing requires WebGL in this browser.')
+      return
+    }
     renderer.setSize(width, height)
     rendererRef.current = renderer
     container.innerHTML = ''
     container.appendChild(renderer.domElement)
+    const observer = new ResizeObserver(() => {
+      const width = container.clientWidth
+      if (!width) return
+      renderer.setSize(width, height)
+      camera.aspect = width / height
+      camera.updateProjectionMatrix()
+    })
+    observer.observe(container)
 
     const controls = new OrbitControls(camera, renderer.domElement)
     controls.enableDamping = true
@@ -201,6 +219,8 @@ const Organ3DViewer = forwardRef(function Organ3DViewer({ affectedSpecialty, sha
           })
         )
 
+        if (cancelled) return
+        if (!group.children.length) setViewerMessage('No anatomical model is available for this organ.')
         // Center and scale the loaded organ group
         const box = new THREE.Box3().setFromObject(group)
         if (!box.isEmpty()) {
@@ -213,7 +233,12 @@ const Organ3DViewer = forwardRef(function Organ3DViewer({ affectedSpecialty, sha
         }
         setLoading(false)
       })
-      .catch(() => setLoading(false))
+      .catch(() => {
+        if (!cancelled) {
+          setViewerMessage('The anatomical model could not be loaded.')
+          setLoading(false)
+        }
+      })
 
     const onClick = (e) => {
       const rect = renderer.domElement.getBoundingClientRect()
@@ -258,7 +283,11 @@ const Organ3DViewer = forwardRef(function Organ3DViewer({ affectedSpecialty, sha
       cancelAnimationFrame(animId)
       renderer.domElement.removeEventListener('click', onClick)
       renderer.domElement.removeEventListener('mousemove', onMouseMove)
+      observer.disconnect()
+      controls.dispose()
       renderer.dispose()
+      renderer.domElement.remove()
+      rendererRef.current = null
     }
   }, [organKey, theme])
 
@@ -282,7 +311,7 @@ const Organ3DViewer = forwardRef(function Organ3DViewer({ affectedSpecialty, sha
       const scn = sceneRef.current
       const cam = cameraRef.current
       const grp = groupRef.current
-      if (!ren || !scn || !cam || !grp) return []
+      if (!ren || !scn || !cam || !grp?.children.length) return { shots: [], flaggedParts: [] }
 
       const prevPos = cam.position.clone()
       const saved = []
@@ -351,7 +380,7 @@ const Organ3DViewer = forwardRef(function Organ3DViewer({ affectedSpecialty, sha
     <div className="card full-span">
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem', flexWrap: 'wrap', gap: '0.5rem' }}>
         <h2 style={{ marginBottom: 0 }}>
-          3D Anatomical Organ & Sub-Part Inspector ({partsCount} meshes)
+          Anatomy viewer <span className="count">{partsCount} meshes</span>
         </h2>
         <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
           {['front', 'top', 'side', 'iso'].map((v) => (
@@ -369,6 +398,7 @@ const Organ3DViewer = forwardRef(function Organ3DViewer({ affectedSpecialty, sha
             <input type="range" min="0.15" max="1" step="0.05" value={opacity} onChange={(e) => setOpacity(Number(e.target.value))} style={{ width: '75px' }} />
           </label>
           <select
+            aria-label="Model theme"
             value={theme}
             onChange={(e) => setTheme(e.target.value)}
             style={{ padding: '0.35rem 0.6rem', borderRadius: '6px', border: '1px solid var(--border-subtle)', fontSize: '0.85rem' }}
@@ -378,6 +408,7 @@ const Organ3DViewer = forwardRef(function Organ3DViewer({ affectedSpecialty, sha
             <option value="teal">Theme: Clinical Teal</option>
           </select>
           <select
+            aria-label="Organ"
             value={organKey}
             onChange={(e) => setOrganKey(e.target.value)}
             style={{ padding: '0.35rem 0.6rem', borderRadius: '6px', border: '1px solid var(--border-subtle)', fontSize: '0.85rem' }}
@@ -389,9 +420,10 @@ const Organ3DViewer = forwardRef(function Organ3DViewer({ affectedSpecialty, sha
         </div>
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: selectedPart ? '1fr 320px' : '1fr', gap: '1rem' }}>
+      <div className={selectedPart ? 'organ-layout has-selection' : 'organ-layout'}>
         <div style={{ position: 'relative' }}>
-          <div ref={mountRef} style={{ width: '100%', height: '380px', borderRadius: '8px', overflow: 'hidden' }} />
+          <div ref={mountRef} style={{ width: '100%', height: '380px', background: '#0F172A', borderRadius: '8px', overflow: 'hidden' }} />
+          {viewerMessage && <div role="status" className="viewer-message">{viewerMessage}</div>}
           {hoveredPart && (
             <div style={{
               position: 'absolute',
