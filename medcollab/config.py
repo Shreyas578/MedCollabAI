@@ -10,6 +10,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ARTIFACT_CACHE_DIR = PROJECT_ROOT / "artifacts_cache"
 ARTIFACT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+DEFAULT_SYNTHEA_DIR = PROJECT_ROOT / "synthea"
 
 # Target clinical specialties for the Specialty Ranker
 SPECIALTIES = [

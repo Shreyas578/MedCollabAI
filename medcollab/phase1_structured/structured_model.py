@@ -50,18 +50,24 @@ class StructuredSpecialtyRanker:
 
         num_classes = len(self.label_encoder.classes_)
         self.model = xgb.XGBClassifier(
-            n_estimators=200,
+            n_estimators=100,
             max_depth=5,
             learning_rate=0.05,
             subsample=0.8,
             colsample_bytree=0.8,
             objective="multi:softprob" if num_classes > 2 else "binary:logistic",
-            eval_metric="mlogloss" if num_classes > 2 else "logloss",
+            eval_metric=["mlogloss", "merror"] if num_classes > 2 else ["logloss", "error"],
             random_state=self.random_state,
             n_jobs=-1,
         )
-        self.model.fit(X_train, y_train)
+        self.model.fit(X_train, y_train, eval_set=[(X_test, y_test)], verbose=False)
         self.explainer = shap.TreeExplainer(self.model)
+
+        evals = self.model.evals_result().get("validation_0", {})
+        loss_key = "mlogloss" if "mlogloss" in evals else "logloss"
+        err_key = "merror" if "merror" in evals else "error"
+        losses = evals.get(loss_key, [0.5])
+        accuracies = [1.0 - e for e in evals.get(err_key, [0.5])]
 
         probs = self.model.predict_proba(X_test)
         preds = np.argmax(probs, axis=1)
@@ -88,6 +94,10 @@ class StructuredSpecialtyRanker:
             "classes_trained": [
                 ID_TO_SPECIALTY[int(c)] for c in self.label_encoder.classes_
             ],
+            "losses": losses,
+            "accuracies": accuracies,
+            "y_test": y_test.tolist(),
+            "y_pred": preds.tolist(),
         }
 
     def predict_with_explanation(self, record: pd.DataFrame, top_k: int = 3) -> Dict[str, Any]:

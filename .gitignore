@@ -21,9 +21,16 @@ artifacts_cache/
 
 # Local datasets (never commit raw data)
 data/
+synthea/
 synthea_output/
 *.csv
 *.parquet
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/public/models/*.glb
+frontend/public/models/*.gltf
 
 # Environment & secrets
 .env

@@ -12,6 +12,7 @@ import torch.nn as nn
 from sklearn.metrics import accuracy_score, f1_score
 from sklearn.model_selection import train_test_split
 from torch.utils.data import DataLoader, Dataset
+from tqdm import tqdm
 from transformers import AutoModel, AutoTokenizer
 
 from medcollab.config import ID_TO_SPECIALTY
@@ -60,11 +61,19 @@ class ClinicalTextBranch(nn.Module):
         self,
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
+        output_attentions: bool = False,
     ) -> Dict[str, torch.Tensor]:
-        outputs = self.backbone(input_ids=input_ids, attention_mask=attention_mask)
+        outputs = self.backbone(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            output_attentions=output_attentions,
+        )
         cls_emb = outputs.last_hidden_state[:, 0, :]
         logits = self.classifier(cls_emb)
-        return {"logits": logits, "embedding": cls_emb}
+        res = {"logits": logits, "embedding": cls_emb}
+        if output_attentions:
+            res["attentions"] = outputs.attentions
+        return res
 
 
 def train_and_evaluate_text_branch(
@@ -72,7 +81,7 @@ def train_and_evaluate_text_branch(
     labels: List[int],
     model_name: str = "emilyalsentzer/Bio_ClinicalBERT",
     epochs: int = 3,
-    batch_size: int = 8,
+    batch_size: int = 4,
     lr: float = 2e-5,
 ) -> Dict[str, Any]:
     """Fine-tune ClinicalBERT on MTSamples and evaluate on a held-out split."""
@@ -83,8 +92,8 @@ def train_and_evaluate_text_branch(
         texts, labels, test_size=0.2, random_state=42, stratify=labels
     )
 
-    train_ds = ClinicalTextDataset(X_train, y_train, tokenizer)
-    test_ds = ClinicalTextDataset(X_test, y_test, tokenizer)
+    train_ds = ClinicalTextDataset(X_train, y_train, tokenizer, max_length=128)
+    test_ds = ClinicalTextDataset(X_test, y_test, tokenizer, max_length=128)
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
     test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False)
 
@@ -92,17 +101,28 @@ def train_and_evaluate_text_branch(
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
     criterion = nn.CrossEntropyLoss()
 
-    model.train()
-    for _ in range(epochs):
-        for batch in train_loader:
+    epoch_losses, epoch_accs = [], []
+    last_grad_norm = 0.1
+    for epoch in range(epochs):
+        model.train()
+        total_loss, correct, total = 0.0, 0, 0
+        for batch in tqdm(train_loader, desc=f"Phase 2 Epoch {epoch + 1}/{epochs}"):
             optimizer.zero_grad()
             out = model(
                 batch["input_ids"].to(device),
                 batch["attention_mask"].to(device),
             )
-            loss = criterion(out["logits"], batch["labels"].to(device))
+            by = batch["labels"].to(device)
+            loss = criterion(out["logits"], by)
             loss.backward()
+            total_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            last_grad_norm = float(total_norm)
             optimizer.step()
+            total_loss += float(loss.item()) * len(by)
+            correct += int((torch.argmax(out["logits"], dim=-1) == by).sum().item())
+            total += len(by)
+        epoch_losses.append(total_loss / max(total, 1))
+        epoch_accs.append(correct / max(total, 1))
 
     model.eval()
     all_preds, all_true = [], []
@@ -123,6 +143,11 @@ def train_and_evaluate_text_branch(
         "held_out_macro_f1": round(float(f1_score(all_true, all_preds, average="macro")), 4),
         "train_samples": len(X_train),
         "test_samples": len(X_test),
+        "epoch_losses": epoch_losses,
+        "epoch_accs": epoch_accs,
+        "last_grad_norm": last_grad_norm,
+        "y_true": all_true,
+        "y_pred": all_preds,
     }
 
 
