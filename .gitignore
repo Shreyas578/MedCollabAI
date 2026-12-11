@@ -11,13 +11,7 @@ build/
 venv/
 env/
 
-# Model artifacts & derived cache
-artifacts_cache/
-*.pt
-*.pth
-*.joblib
-*.pkl
-*.faiss
+
 
 # Local datasets (never commit raw data)
 data/
