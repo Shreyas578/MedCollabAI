@@ -50,15 +50,15 @@ export default function App() {
 
   const [form, setForm] = useState({
     patient_id: 'PT-8841',
-    age: 62,
-    systolic_bp: 148,
-    cholesterol: 242,
-    fasting_glucose: 118,
-    max_heart_rate: 132,
+    age: 45,
+    systolic_bp: 118,
+    cholesterol: 175,
+    fasting_glucose: 92,
+    max_heart_rate: 78,
     hba1c: '',
     clinical_note: '62yo male with exertional chest tightness and mild dyspnea.',
     receiving_specialty: 'Auto',
-    has_ecg: true,
+    has_ecg: false,
     has_imaging: true,
   })
 
@@ -370,13 +370,16 @@ export default function App() {
   const submitConsultation = async (e) => {
     e.preventDefault()
     if (!consultNote.trim()) return
+    const targetSpec = form.receiving_specialty !== 'Auto'
+      ? form.receiving_specialty
+      : (analysis?.specialty_rankings?.[0]?.suggested_specialty || 'Cardiology')
     const res = await fetch('/api/consultations', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         patient_id: form.patient_id,
         from_specialty: 'Internal Medicine',
-        to_specialty: form.receiving_specialty,
+        to_specialty: targetSpec,
         note: consultNote,
       }),
     })
@@ -444,7 +447,40 @@ export default function App() {
                 </pre>
               </div>
               <div className="card">
-                <h2><CheckCircle2 size={18} /> Specialist report</h2>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem' }}>
+                  <h2 style={{ marginBottom: 0 }}><CheckCircle2 size={18} /> Specialist report</h2>
+                  <div style={{ display: 'flex', gap: '0.4rem' }}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const blob = new Blob([selectedCase.original_doc_text || ''], { type: 'text/plain;charset=utf-8' })
+                        const url = URL.createObjectURL(blob)
+                        const a = document.createElement('a')
+                        a.href = url
+                        a.download = selectedCase.original_doc_name || `${selectedCase.patient_id}_original.txt`
+                        a.click()
+                        URL.revokeObjectURL(url)
+                      }}
+                      style={{ fontSize: '0.75rem', padding: '0.3rem 0.6rem', background: '#0B2B26', color: '#fff', border: 'none', borderRadius: '5px', cursor: 'pointer' }}
+                    >
+                      Download Original
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const win = window.open('', '_blank')
+                        if (win) {
+                          win.document.write(selectedCase.report_html || `<pre>${selectedCase.summary_text}</pre>`)
+                          win.document.close()
+                          win.print()
+                        }
+                      }}
+                      style={{ fontSize: '0.75rem', padding: '0.3rem 0.6rem', background: '#007A78', color: '#fff', border: 'none', borderRadius: '5px', cursor: 'pointer' }}
+                    >
+                      Export / Save PDF
+                    </button>
+                  </div>
+                </div>
                 <iframe
                   title="Specialist Report"
                   srcDoc={selectedCase.report_html || `<pre>${selectedCase.summary_text}</pre>`}

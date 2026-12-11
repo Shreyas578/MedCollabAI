@@ -183,6 +183,7 @@ def analyze_patient(req: PatientAnalyzeRequest) -> Dict[str, Any]:
         "Neurology": ["stroke", "weakness", "slurred", "headache", "seizure", "numbness"],
         "Gastroenterology": ["abdom", "nausea", "vomit", "liver", "stomach", "bowel"],
         "Nephrology": ["kidney", "renal", "creatinine", "urine", "edema"],
+        "Rheumatology": ["dermatomyositis", "rheumat", "myopathy", "arthritis", "autoimmune", "immunosuppressive", "joint", "lupus"],
     }
     for spec_name, kws in kw_spec.items():
         if spec_name in SPECIALTIES:

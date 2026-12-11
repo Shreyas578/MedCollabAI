@@ -58,7 +58,9 @@ flowchart TD
 ### Interactive Clinical Workstation & Collaboration (`frontend/` + `medcollab/api/server.py`)
 - **Role-Based Authentication (Sign Up & Sign In)** backed by **MySQL (`medcollab_db`)** with Diagnostic Doctor, Specialist (24 specialties), and Patient roles.
 - **Smart Report Upload (`.pdf`, `.docx`, `.txt`, `.json`):** Automatically extracts clinical text, vitals/age, and **embedded X-ray/CT images** from PDFs and runs Phase 4 Saliency automatically.
-- **360° 3D Anatomical Organ & Sub-Part Inspector (`Organ3DViewer.jsx`):**
+- **360° 3D Anatomical Organ & Sub-Part Inspector
+3d Models : https://lifesciencedb.jp/bp3d/ 
+(`Organ3DViewer.jsx`):**
   - Indexes **3,579 real FMA `.obj` meshes** across **22 organs** (Heart, Lungs, Brain, Liver, Kidneys, Pancreas, Stomach, Intestines, Thyroid, Spleen, Bladder, Eye, Spine, Skull, Ribcage, Pelvis, Femur, Diaphragm, Uterus, Prostate, Larynx, Ear).
   - Realistic anatomical sub-part coloring (arteries red, veins blue, nerves yellow, bone ivory, natural tissue colors).
   - Camera presets (`Front`, `Top`, `Side`, `Iso`), live **Opacity** slider, **3D Themes**, **hover tooltips**, and **click-to-isolate** sub-part SHAP inspection.
